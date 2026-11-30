@@ -1,6 +1,6 @@
 function _run_abm_passage_experiment!(
     model::ResPop_ABM_EvBC,
-    cells::Vector{CancerCellEvBC};
+    cells::DenseCells{3};
     t0::Float64,
     tmax::Float64,
     t_Pass::Union{Float64, Vector{Float64}},
@@ -204,7 +204,7 @@ end
 
 function _run_abm_passage_experiment!(
     model::ResDmg_ABM_EvBC,
-    cells::Vector{ResDmgCellEvBC};
+    cells::DenseCells{4};
     t0::Float64,
     tmax::Float64,
     t_Pass::Union{Float64, Vector{Float64}},
@@ -465,7 +465,7 @@ function _simulate_experiment_abm(model::ResPop_ABM_EvBC, exp::ExperimentParams;
         instant_kill = _instant_kill_state(model.abm, drug_treatment)
         rep_cells_evbc, next_cell_id, lineage_records = _to_evbc_cells(rep_cells_base[i];
             t0 = 0.0, start_id = next_cell_id)
-        rep_cells_base[i] = CancerCell[]
+        rep_cells_base[i] = _empty_dense_like(rep_cells_base[i])
         extend_with_dead_cells!(rep_cells_evbc, model.abm.Nbuff, make_dead_cell_evbc)
 
         sim = _run_abm_passage_experiment!(
@@ -483,7 +483,7 @@ function _simulate_experiment_abm(model::ResPop_ABM_EvBC, exp::ExperimentParams;
             neutral_tracker = neutral_tracker,
             instant_kill = instant_kill
         )
-        rep_cells_evbc = CancerCellEvBC[]
+        rep_cells_evbc = _empty_dense_like(rep_cells_evbc)
         next_cell_id = sim["next_cell_id"]
 
         sim_df = DataFrame(
@@ -614,7 +614,7 @@ function _simulate_experiment_abm(model::ResDmg_ABM_EvBC, exp::ExperimentParams;
         rep_tmax = _replicate_tmax(exp.tmax, n_rep, i)
         rep_cells_evbc, next_cell_id, lineage_records = _to_evbc_cells(rep_cells_base[i];
             t0 = 0.0, start_id = next_cell_id)
-        rep_cells_base[i] = ResDmgCell[]
+        rep_cells_base[i] = _empty_dense_like(rep_cells_base[i])
         extend_with_dead_cells!(rep_cells_evbc, model.abm.Nbuff, make_dead_resdmg_cell_evbc)
 
         sim = _run_abm_passage_experiment!(
@@ -631,7 +631,7 @@ function _simulate_experiment_abm(model::ResDmg_ABM_EvBC, exp::ExperimentParams;
             sub_sample_cells = sub_sample_cells, K = K,
             neutral_tracker = neutral_tracker
         )
-        rep_cells_evbc = ResDmgCellEvBC[]
+        rep_cells_evbc = _empty_dense_like(rep_cells_evbc)
         next_cell_id = sim["next_cell_id"]
 
         sim_df = DataFrame(
@@ -707,7 +707,7 @@ end
 
 function _run_abm_simple!(
     model::ResPop_ABM_EvBC,
-    cells::Vector{CancerCellEvBC};
+    cells::DenseCells{3};
     t0::Float64,
     tmax::Float64,
     Nmax::Int64,
@@ -787,7 +787,7 @@ end
 
 function _run_abm_simple!(
     model::ResDmg_ABM_EvBC,
-    cells::Vector{ResDmgCellEvBC};
+    cells::DenseCells{4};
     t0::Float64,
     tmax::Float64,
     Nmax::Int64,

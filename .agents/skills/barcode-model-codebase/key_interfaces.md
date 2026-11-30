@@ -156,8 +156,8 @@ Retain existing passage sampling/integer conversion, total-population-below-one 
 A standard ABM implementation should provide:
 
 - A concrete subtype of `ABMModel`.
-- A cell type.
-- A state wrapper around the cell vector.
+- A dense individual-cell container, with read-only cell summaries for inspection.
+- A state wrapper around the dense population and optional history bookkeeping.
 - Count/output structs as needed.
 - Seeding logic.
 - Model-specific event functions.
@@ -185,16 +185,18 @@ ResPop and ResDmg each have model-family `_abm_types.jl` and `_abm_events.jl` su
 
 ### Shared ABM Safeguards
 
-These numerical and buffer contracts apply to both coupling modes in standard ABM and EvBC:
+These numerical and storage contracts apply to both coupling modes and all five ABM variants:
 
-- `order_cells!` preserves every live cell and its metadata in empty, full, and mixed/unsorted buffers; cleanup replaces only dead cells.
-- Check and select a dead slot only inside an accepted birth branch. Non-birth events need no spare slot. A birth without space produces an informative buffer error.
-- Stop at `Nmax` before drawing a proposal when the initial population already meets/exceeds the cap. A birth that reaches the cap returns immediately after updating cells/counts and recording the post-birth population at that division time. Cap returns retain the exact time in both `tvec` and `fin_t`, allowing passage handling to resume at the correct event time without an extra waiting-time draw.
-- Fixed full-run proposal bounds cover all phenotype rates, fitness costs, treatment states, and ResDmg damaged-cell death even without treatment. The same envelope governs exponential waiting times and disjoint event-selection intervals, so at most one biological event executes per proposal.
-- Only independent mode adds conversion bounds: `max(mu, sig + al)` for ResPop or `max(mu, sig)` for ResDmg. This sum bounds competing rates; it is not a probability constraint.
-- Clamp density-scaled birth/death factors to zero above capacity. Evaluate treatment-dependent activity at the proposed event time. Preserve the existing concentration lookup and onset-zero initialisation, including treatment-off precedence for simultaneous on/off at zero.
-- Below `Nmax`, handle a zero proposal envelope by finishing at the requested horizon with unchanged populations. This is defensive core behaviour, not a reason to bypass public biological validation.
-- Independent conversion updates phenotype flags and counts only; it preserves total live population, barcode, alive status, and live/dead position vectors. Independent births reuse existing birth helpers with phenotype-outcome probabilities disabled.
+- Dense live prefixes contain contiguous phenotype blocks: S/R/E for ResPop, S/DS/DR/R for ResDmg, and S_EG0/S_EG1/R_EG0/R_EG1/E_EG0/E_EG1 for InVivo. Named counts define membership; no per-cell phenotype/alive flags or live/dead masks are maintained.
+- Block insertion, deletion and conversion move complete barcode/history/ID payloads together. Optional mutation and lineage arrays are absent when disabled. Conversion preserves population, barcode, mutation history and identity.
+- Check spare capacity only for an accepted birth. Non-birth events need no spare slot; a birth without space produces an informative `Nbuff` error.
+- Stop immediately when initially at `Nmax`, or after recording a cap-reaching birth. Retain exact cap time in `tvec` and `fin_t`; apply a due population-triggered instantaneous treatment before testing the resulting cap condition.
+- Sample actual aggregate event activities and then a uniform source cell. Coupled births choose daughter outcomes with the existing probabilities; independent conversions have their own channels without birth/density multipliers. Keep explicit rate equations in each current model script rather than extracting a shared biological engine.
+- Clamp density-scaled birth/death factors to zero above capacity. ResDmg damage and repair retain their existing separate rates, and damaged-cell mortality persists after drug withdrawal.
+- Preserve the existing concentration solver and actual nearest-table lookup, including duplicate/final-bin behavior and onset-zero/off precedence. Restart an exponential only at activity-changing boundaries; observation marks consume no random draws.
+- Positive `t_frac` gives fixed-grid population records spaced by effective core `tmax * t_frac`, anchored at the segment start. Zero records accepted biological events. Always retain initial/terminal states and ordered pre/post instantaneous-treatment rows; barcode tracking uses its independent existing clock.
+- Zero activity advances to the next activity-changing boundary or horizon without a biological event. This does not bypass public biological validation.
+- Bottlenecks and replicate splitting sample cells without replacement, preserve full metadata and keep replicate batches disjoint. Barcode and mutation subsamples refer to the same selected cells.
 
 ## EvBC Lineage Interface
 
@@ -271,8 +273,8 @@ Hybrid states should:
 
 ABM states should:
 
-- Wrap a vector of mutable cell objects.
-- Preserve the live/dead buffer convention.
+- Wrap a dense population whose named phenotype counts define its live prefix and blocks.
+- Preserve reserved-capacity checks and move all enabled cell metadata together.
 - Be passed into `run_model_core_abm`.
 
 Lineage-aware states should:

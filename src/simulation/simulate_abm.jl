@@ -1,6 +1,6 @@
 ﻿function _run_abm_passage_experiment!(
     model::ResPop_ABM,
-    cells::Vector{CancerCell};
+    cells::DenseCells{3};
     t0::Float64,
     tmax::Float64,
     t_Pass::Union{Float64, Vector{Float64}},
@@ -285,14 +285,8 @@ function _expand_split_cells_abm(model::ResPop_ABM, exp::ExperimentParams, n_rep
 
     n_rep * final_seed <= length(exp_cells) || error("Not enough cells for $n_rep replicates of size $final_seed.")
     pot_lin_dfs !== nothing && push!(pot_lin_dfs, get_counts(exp_cells, "POT_P0"))
-    rep_cells = sample(exp_cells, n_rep * final_seed, replace = false)
-    rep_cells = reshape(rep_cells, (final_seed, n_rep))
-
-    fin_rep_cells = Vector{Vector{CancerCell}}(undef, n_rep)
-    for i in 1:n_rep
-        fin_rep_cells[i] = collect(rep_cells[:, i])
-    end
-    return fin_rep_cells
+    # Draw successive disjoint batches without materializing all live cells.
+    return _dense_split!(exp_cells, final_seed, n_rep)
 end
 
 function _simulate_experiment_abm(model::ResPop_ABM, exp::ExperimentParams; kwargs...)
@@ -360,7 +354,7 @@ function _simulate_experiment_abm(model::ResPop_ABM, exp::ExperimentParams; kwar
             neutral_tracker = neutral_tracker,
             instant_kill = instant_kill
         )
-        rep_cells[i] = CancerCell[]
+        rep_cells[i] = _empty_dense_like(rep_cells[i])
 
         sim_df = DataFrame(
             t = sim["tvec"],
@@ -435,7 +429,7 @@ end
 
 function _run_abm_passage_experiment!(
     model::ResDmg_ABM,
-    cells::Vector{ResDmgCell};
+    cells::DenseCells{4};
     t0::Float64,
     tmax::Float64,
     t_Pass::Union{Float64, Vector{Float64}},
@@ -721,14 +715,8 @@ function _expand_split_cells_abm(model::ResDmg_ABM, exp::ExperimentParams, n_rep
 
     n_rep * final_seed <= length(exp_cells) || error("Not enough cells for $n_rep replicates of size $final_seed.")
     pot_lin_dfs !== nothing && push!(pot_lin_dfs, get_counts(exp_cells, "POT_P0"))
-    rep_cells = sample(exp_cells, n_rep * final_seed, replace = false)
-    rep_cells = reshape(rep_cells, (final_seed, n_rep))
-
-    fin_rep_cells = Vector{Vector{ResDmgCell}}(undef, n_rep)
-    for i in 1:n_rep
-        fin_rep_cells[i] = collect(rep_cells[:, i])
-    end
-    return fin_rep_cells
+    # Draw successive disjoint batches without materializing all live cells.
+    return _dense_split!(exp_cells, final_seed, n_rep)
 end
 
 function _simulate_experiment_abm(model::ResDmg_ABM, exp::ExperimentParams; kwargs...)
@@ -791,7 +779,7 @@ function _simulate_experiment_abm(model::ResDmg_ABM, exp::ExperimentParams; kwar
             sub_sample_cells = sub_sample_cells, K = K,
             neutral_tracker = neutral_tracker
         )
-        rep_cells[i] = ResDmgCell[]
+        rep_cells[i] = _empty_dense_like(rep_cells[i])
 
         sim_df = DataFrame(
             t = sim["tvec"],
@@ -863,7 +851,7 @@ end
 
 function _run_abm_simple!(
     model::ResPop_ABM,
-    cells::Vector{CancerCell};
+    cells::DenseCells{3};
     t0::Float64,
     tmax::Float64,
     Nmax::Int64,
@@ -932,7 +920,7 @@ end
 
 function _run_abm_simple!(
     model::ResDmg_ABM,
-    cells::Vector{ResDmgCell};
+    cells::DenseCells{4};
     t0::Float64,
     tmax::Float64,
     Nmax::Int64,
@@ -1173,11 +1161,11 @@ function _expand_split_cells_abm(model::ResPopInVivo_ABM, exp::ExperimentParams,
     live = alive_cells(cells)
     n_batches = length(rep_design)
     length(live) >= n_batches*nseed || error("Not enough cells for $n_batches replicate batches of size $nseed.")
-    sampled = sample(live, n_batches*nseed, replace = false)
-    reps = Vector{Vector{InVivoCancerCell}}()
+    batches = _dense_split!(live, nseed, n_batches)
+    reps = DenseCells{6}[]
     grafts = NamedTuple[]
     for (i, rec) in enumerate(rep_design)
-        batch = sampled[((i-1)*nseed+1):(i*nseed)]
+        batch = batches[i]
         batch, stats = engraftment_selection(batch, model.params.pEG, model.params.sEG)
         _push_invivo_engraftment!(grafts, rec.cond, rec.rep, 1, stats)
         push!(reps, batch)
@@ -1185,7 +1173,7 @@ function _expand_split_cells_abm(model::ResPopInVivo_ABM, exp::ExperimentParams,
     return reps, grafts
 end
 
-function _run_abm_passage_experiment!(model::ResPopInVivo_ABM, cells::Vector{InVivoCancerCell};
+function _run_abm_passage_experiment!(model::ResPopInVivo_ABM, cells::DenseCells{6};
     tmax::Float64, t_Pass, Nseed::Int64, Nmax::Int64, Cc::Int64,
     treat_ons, treat_offs, dt_save_at, Nbuff::Int64, R_real::String, t_frac,
     rep::Int64, treat::Bool, drug_effect::Symbol, cond::String = "DT",
@@ -1284,7 +1272,7 @@ function _simulate_experiment_abm(model::ResPopInVivo_ABM, exp::ExperimentParams
             treat_ons = exp.treat_ons, treat_offs = exp.treat_offs, dt_save_at = dt_save_at,
             Nbuff = model.abm.Nbuff, R_real = R_real, t_frac = t_frac, rep = rec.rep, treat = rec.treat,
             drug_effect = de, cond = rec.cond, sub_sample_cells = sub_sample_cells, K = K, full_pheno_bc = full_pheno_bc)
-        reps[i] = InVivoCancerCell[]
+        reps[i] = _empty_dense_like(reps[i])
         push!(lin_dfs, result["lin_df"])
         full_pheno_bc && push!(pheno_dfs, result["pheno_bc_df"])
         sub_sample_cells && push!(sub_dfs, result["sub_lin_df"])

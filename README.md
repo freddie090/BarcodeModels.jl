@@ -435,8 +435,8 @@ Barcode initialization supports three modes: default sequential IDs, generated s
 
 | Parameter | Type (default) | Meaning | Constraints / notes |
 |---|---|---|---|
-| `Nbuff` | `Int64` (`100000`) | Cell-buffer size (live + dead slots). | Increase for large populations; affects memory. |
-| `t_frac` | `Float64` (`0.005`) | Fraction of `tmax` used for ABM population trajectory recording. | Must be in `[0, 1]` at runtime; barcode trajectory cadence uses `lin_track_rec_t`. |
+| `Nbuff` | `Int64` (`100000`) | Reserved cell-slot capacity, including unused birth slots. | Increase for large populations; affects memory. |
+| `t_frac` | `Float64` (`0.005`) | Fraction of the effective core `tmax` used for fixed-grid population recording. | Must be in `[0, 1]`; zero records accepted events. Barcode trajectory cadence uses `lin_track_rec_t`. |
 | `dt_save_at` | `Float64` (`0.1`) | Drug concentration interpolation/save cadence for ABM. | Positive recommended. |
 | `skew_lib` | `Bool` (`false`) | Enable skewed barcode library initialization. | ABM-only feature. |
 | `use_lib_probs` | `Bool` (`false`) | Enable caller-supplied barcode library probabilities. | Mutually exclusive with `skew_lib`. |

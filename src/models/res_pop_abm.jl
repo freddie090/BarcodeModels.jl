@@ -15,7 +15,7 @@ ResPop_ABM(params::ResPopParams; abm::ABMParams = ABMParams()) = ResPop_ABM(para
 ResPop_ABM(; abm::ABMParams = ABMParams(), kwargs...) = ResPop_ABM(ResPopParams(; kwargs...), abm)
 
 function _core_grow_kill_abm!(
-    cells::Vector{CancerCell},
+    cells::DenseCells{3},
     params::ResPopParams,
     sim::ABMSimParams;
     treat::Bool = false,
@@ -23,252 +23,168 @@ function _core_grow_kill_abm!(
     instant_kill::Union{Nothing, InstantKillState} = nothing
 )
     @assert 0.0 <= sim.t_frac <= 1.0 "t_frac must be between 0 and 1."
-    @assert params.drug_effect in RESPOP_DRUG_EFFECTS "drug effect can only take :b, :d, or :c."
     @assert sim.R_real in ["b", "d", "l"] "R_real can only take 'b', 'd' or 'l' as a value."
+    @assert sim.drug_effect in RESPOP_DRUG_EFFECTS "Invalid drug effect."
     instant_kill !== nothing && treat && throw(ArgumentError("Instantaneous and concentration treatment cannot both be enabled."))
-
     independent = params.transition_coupling === :independent_rate
     de = sim.drug_effect
     validate_resistant_birth_drug_effect(params, sim.R_real; drug_effect = de)
 
-    lam = params.b - params.d
-    drug_concs = nothing
-    if treat
-        drug_concs = drug_treat_concs(sim.tmax, params.k, params.Dc,
-                                      sim.treat_ons, sim.treat_offs, sim.dt_save_at)
-    end
-
-    # Fixed full-run bounds cover every phenotype, in either coupling mode.
-    bR_bound = sim.R_real == "b" ? params.b - lam * params.del :
-        (sim.R_real == "l" ? params.b * (1 - params.del) : params.b)
-    bmax = max(params.b, bR_bound, 0.0)
-    dR_bound = sim.R_real == "d" ? params.d + lam * params.del : params.d
-    drug_death_bound = treat && de in (:d, :c) ? params.Dc * max(1.0, 1 - params.psi) : 0.0
-    dmax = max(params.d, dR_bound, 0.0) + drug_death_bound
-    transitionmax = independent ? max(params.mu, params.sig + params.al) : 0.0
-    bdmax = bmax + dmax + transitionmax
-
     t = sim.t0
+    phen_counts = cells.counts
+    Nt = length(cells)
     _lin_track_start!(sim, cells)
-    t_rec_change = sim.tmax * sim.t_frac
-    t_rec = t_rec_change
-    tvec = Float64[t]
-
-    order_cells!(cells, make_dead_cell)
-    live_vec = live_positions(cells)
-    dead_vec = dead_positions(cells)
-
-    Nt = n_alive(cells)
-    Rcount = Int64(sum(cell -> cell.R && cell.alive, cells))
-    Ecount = Int64(sum(cell -> cell.E && cell.alive, cells))
-    Scount = Int64(sum(cell -> !cell.R && !cell.E && cell.alive, cells))
-    phen_counts = PhenoCounts(Scount, Rcount, Ecount)
-
     Nvec = Int64[Nt]
+    tvec = Float64[t]
     Svec = Int64[phen_counts.Scount]
     Rvec = Int64[phen_counts.Rcount]
     Evec = Int64[phen_counts.Ecount]
     Pvec = Int64[sim.Passage]
 
-    if Nt > 0 && (_instant_kill_due(instant_kill, t, t) || _instant_population_due(instant_kill, Nt))
-        Nt = _record_instant_kill!(cells, phen_counts, live_vec, dead_vec, instant_kill,
-            sim, Nvec, tvec, Svec, Rvec, Evec, Pvec; time = t)
-        Nt == 0 && return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
-    end
-
-    # A population already at the cap needs no event proposal or clock advance.
-    if Nt >= sim.Nmax
-        return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
-    end
-
-    if bdmax == 0.0
-        if Nt > 0 && _instant_kill_due(instant_kill, t, sim.tmax)
-            t = instant_kill.settings.inst_kill_time
-            Nt = _record_instant_kill!(cells, phen_counts, live_vec, dead_vec, instant_kill,
-                sim, Nvec, tvec, Svec, Rvec, Evec, Pvec)
-            Nt == 0 && return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
+    # Population observations use the unchanged pre-event state on a fixed grid.
+    # Mandatory endpoint and cap records retain the exact stopping time.
+    function record_population!(time)
+        if tvec[end] == time && Nvec[end] == length(cells) && Svec[end] == phen_counts.Scount && Rvec[end] == phen_counts.Rcount && Evec[end] == phen_counts.Ecount
+            return nothing
         end
-        t = sim.tmax
-        push!(tvec, t)
-        push!(Nvec, Nt)
+        push!(Nvec, length(cells))
+        push!(tvec, time)
         push!(Svec, phen_counts.Scount)
         push!(Rvec, phen_counts.Rcount)
         push!(Evec, phen_counts.Ecount)
         push!(Pvec, sim.Passage)
+        nothing
     end
 
-    while t <= sim.tmax && bdmax > 0.0
-        Nt > 0 || error("ABM core loop encountered non-positive live population (Nt=$(Nt)).")
+    if Nt > 0 && (_instant_kill_due(instant_kill, t, t) || _instant_population_due(instant_kill, Nt))
+        Nt = _record_instant_kill!(cells, phen_counts, instant_kill, sim, Nvec, tvec, Svec, Rvec, Evec, Pvec; time = t)
+    end
+    if Nt == 0 || Nt >= sim.Nmax || t >= sim.tmax
+        return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
+    end
 
-        live_pos = rand(1:length(cells))
-
-        while live_vec[live_pos] == 0
-            live_pos = rand(1:length(cells))
+    # Phenotype birth/death coefficients retain the original fitness and drug
+    # equations. They change only at exposure boundaries; density changes per event.
+    function phenotype_rates(drug, gamma)
+        lam = params.b - params.d
+        bS, dS = params.b, params.d
+        bE, dE = params.b, params.d
+        bR, dR = if params.del > 0.0
+            sim.R_real == "b" ? (max(params.b - lam * params.del, 0.0), params.d) :
+            sim.R_real == "d" ? (params.b, max(params.d + lam * params.del, 0.0)) :
+            (max(params.b * (1 - params.del), 0.0), max(params.d * (1 - params.del), 0.0))
+        else
+            (params.b, params.d)
         end
-
-        ran = rand(Uniform(0, bdmax))
-        denom = bdmax * Nt
-        denom > 0.0 || error("ABM core loop encountered non-positive time-step denominator (bdmax*Nt=$(denom)).")
-        dt = -log(rand()) / denom
-        if _instant_kill_due(instant_kill, t, min(t + dt, sim.tmax))
-            t = instant_kill.settings.inst_kill_time
-            Nt = _record_instant_kill!(cells, phen_counts, live_vec, dead_vec, instant_kill,
-                sim, Nvec, tvec, Svec, Rvec, Evec, Pvec)
-            if Nt == 0 || t == sim.tmax
-                return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
+        if treat
+            protected = drug * (1 - params.psi)
+            if de == :d
+                dS += drug
+                dR += protected
+                dE += protected
+            elseif de == :b
+                bS -= drug
+                bR -= protected
+                bE -= protected
+            else
+                bS -= drug
+                bR -= protected
+                bE -= protected
+                if bS < 0.0
+                    dS -= bS
+                    bS = 0.0
+                end
+                if bR < 0.0
+                    dR -= bR
+                    bR = 0.0
+                end
+                if bE < 0.0
+                    dE -= bE
+                    bE = 0.0
+                end
             end
-            # Discard the interrupted proposal; resume the stochastic clock after killing.
+        end
+        return bS, dS, bR, dR, bE, dE
+    end
+
+    exposure = _abm_exposure(sim, params, treat)
+    level = 1
+    rates = phenotype_rates(exposure.drug[level], exposure.resistance[level])
+    cadence = sim.tmax * sim.t_frac
+    next_record = sim.t_frac > 0.0 ? t + cadence : Inf
+
+    while t < sim.tmax && Nt > 0
+        # Total activities combine current phenotype counts with per-cell rates.
+        # Independent conversions, damage and repair have no density multiplier.
+        density_factor = max(1 - Nt / sim.Cc, 0.0)
+        gamma = exposure.resistance[level]
+        bS, dS, bR, dR, bE, dE = rates
+        activities = (phen_counts.Scount * bS * density_factor,
+            phen_counts.Scount * dS * density_factor,
+            phen_counts.Rcount * bR * density_factor,
+            phen_counts.Rcount * dR * density_factor,
+            phen_counts.Ecount * bE * density_factor,
+            phen_counts.Ecount * dE * density_factor,
+            independent ? phen_counts.Scount * params.mu : 0.0,
+            independent ? phen_counts.Rcount * params.sig : 0.0,
+            independent && treat ? phen_counts.Rcount * params.al * clamp(gamma, 0.0, 1.0) : 0.0)
+        total = sum(activities)
+        isfinite(total) && all(a -> isfinite(a) && a >= 0.0, activities) || error("Invalid ABM event activity.")
+        proposed = total > 0.0 ? t - log(rand()) / total : Inf
+        boundary = exposure.stops[level]
+        kill_time = _instant_kill_due(instant_kill, t, sim.tmax) ? instant_kill.settings.inst_kill_time : Inf
+        stop = min(proposed, boundary, kill_time, sim.tmax)
+        _lin_track_until!(sim.lin_tracker, cells, stop, sim.Passage)
+        while next_record <= stop
+            record_population!(next_record)
+            next_record += cadence
+        end
+        t = stop
+        if t == kill_time
+            Nt = _record_instant_kill!(cells, phen_counts, instant_kill, sim, Nvec, tvec, Svec, Rvec, Evec, Pvec; time = t)
             continue
         end
-        t += dt
-        _lin_track_until!(sim.lin_tracker, cells, min(t, sim.tmax), sim.Passage)
-
-        if t >= t_rec
-            push!(Nvec, Nt)
-            push!(tvec, min(t, sim.tmax))
-            push!(Svec, phen_counts.Scount)
-            push!(Rvec, phen_counts.Rcount)
-            push!(Evec, phen_counts.Ecount)
-            push!(Pvec, sim.Passage)
-            t_rec += t_rec_change
+        t >= sim.tmax && break
+        if proposed >= boundary
+            level += 1
+            rates = phenotype_rates(exposure.drug[level], exposure.resistance[level])
+            continue
         end
 
-        if t >= sim.tmax
-            t = sim.tmax
-            break
-        end
-
-        if params.del > 0.0
-            if cells[live_pos].R
-                cell_b, cell_d = if sim.R_real == "b"
-                    (params.b - (lam * params.del), params.d)
-                elseif sim.R_real == "d"
-                    (params.b, params.d + (lam * params.del))
-                else
-                    (params.b * (1 - params.del), params.d * (1 - params.del))
-                end
+        # Select one accepted event, then a uniform cell from its source block.
+        event = _abm_choose_event(activities, total)
+        if event <= 6
+            group = div(event + 1, 2)
+            cell_pos = rand(_dense_start(cells, group):_dense_end(cells, group))
+            if isodd(event)
+                birth_mutate_event!(cells, cell_pos,
+                    independent ? 0.0 : params.mu, independent ? 0.0 : params.sig,
+                    independent || !treat ? 0.0 : params.al * gamma, phen_counts; neutral_tracker)
             else
-                cell_b = params.b
-                cell_d = params.d
+                death_event!(cells, cell_pos, phen_counts)
             end
-            cell_b = max(cell_b, 0)
-            cell_d = max(cell_d, 0)
         else
-            cell_b = params.b
-            cell_d = params.d
-        end
-
-        if treat
-            curr_dconc = curr_dc(t, drug_concs)
-            if de == :d
-                cell_d += if cells[live_pos].R || cells[live_pos].E
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-            elseif de == :b
-                cell_b -= if cells[live_pos].R || cells[live_pos].E
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-            elseif de == :c
-                cell_b -= if cells[live_pos].R || cells[live_pos].E
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-                if cell_b < 0.0
-                    negative_surplus = abs(cell_b)
-                    cell_b = 0.0
-                    cell_d += negative_surplus
-                end
-            end
-        end
-
-        density_factor = max(1 - Nt / sim.Cc, 0.0)
-        cell_b *= density_factor
-        cell_d *= density_factor
-
-        if ran < cell_b
-            any(!c.alive for c in cells) || error("ABM core loop has no available dead slots for an accepted birth; increase Nbuff.")
-            dead_pos = rand(1:length(cells))
-            while dead_vec[dead_pos] == 0
-                dead_pos = rand(1:length(cells))
-            end
-            if independent
-                birth_mutate_event!(cells, live_pos, dead_pos,
-                                          0.0, 0.0, 0.0, phen_counts)
-            elseif treat
-                curr_rconc = curr_rc(t, drug_concs)
-                al_scal = params.al * curr_rconc
-                birth_mutate_event!(cells, live_pos, dead_pos,
-                                    params.mu, params.sig, al_scal,
-                                    phen_counts)
+            group = event == 7 ? 1 : 2
+            cell_pos = rand(_dense_start(cells, group):_dense_end(cells, group))
+            if event == 7
+                respop_S_to_R_transition_event!(cells, cell_pos, phen_counts)
+            elseif event == 8
+                respop_R_to_S_transition_event!(cells, cell_pos, phen_counts)
             else
-                birth_mutate_event!(cells, live_pos, dead_pos,
-                                    params.mu, params.sig, 0.0,
-                                    phen_counts)
-            end
-
-            _inherit_neutral_mutations!(cells[live_pos], cells[dead_pos], neutral_tracker)
-
-            live_vec[dead_pos] = 1
-            dead_vec[dead_pos] = 0
-            Nt += 1
-            if _instant_population_due(instant_kill, Nt)
-                Nt = _record_instant_kill!(cells, phen_counts, live_vec, dead_vec, instant_kill,
-                    sim, Nvec, tvec, Svec, Rvec, Evec, Pvec; time = t)
-                Nt == 0 && return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
-            end
-            if Nt >= sim.Nmax
-                push!(Nvec, Nt)
-                push!(tvec, t)
-                push!(Svec, phen_counts.Scount)
-                push!(Rvec, phen_counts.Rcount)
-                push!(Evec, phen_counts.Ecount)
-                push!(Pvec, sim.Passage)
-                return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
+                respop_R_to_E_transition_event!(cells, cell_pos, phen_counts)
             end
         end
-
-        if bmax <= ran < bmax + cell_d
-            death_event!(cells, live_pos, phen_counts)
-            live_vec[live_pos] = 0
-            dead_vec[live_pos] = 1
-            Nt -= 1
+        Nt = length(cells)
+        if _instant_population_due(instant_kill, Nt)
+            Nt = _record_instant_kill!(cells, phen_counts, instant_kill, sim, Nvec, tvec, Svec, Rvec, Evec, Pvec; time = t)
         end
-
-        if independent
-            # Fixed, disjoint intervals permit at most one event per proposal.
-            transition_start = bmax + dmax
-            if cells[live_pos].R && !cells[live_pos].E
-                gamma = treat ? clamp(curr_rc(t, drug_concs), 0.0, 1.0) : 0.0
-                if transition_start <= ran < transition_start + params.sig
-                    respop_R_to_S_transition_event!(cells, live_pos, phen_counts)
-                elseif transition_start + params.sig <= ran < transition_start + params.sig + params.al * gamma
-                    respop_R_to_E_transition_event!(cells, live_pos, phen_counts)
-                end
-            elseif !cells[live_pos].R && !cells[live_pos].E
-                if transition_start <= ran < transition_start + params.mu
-                    respop_S_to_R_transition_event!(cells, live_pos, phen_counts)
-                end
-            end
+        if sim.t_frac == 0.0 || Nt == 0 || Nt >= sim.Nmax
+            record_population!(t)
         end
-
-        if Nt <= 0
-            push!(Nvec, Nt)
-            push!(tvec, t)
-            push!(Svec, phen_counts.Scount)
-            push!(Rvec, phen_counts.Rcount)
-            push!(Evec, phen_counts.Ecount)
-            push!(Pvec, sim.Passage)
-            break
-        end
+        Nt >= sim.Nmax && break
     end
-
-    fin_t = instant_kill === nothing ? round(t, digits = 4) : t
-    return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, fin_t))
+    record_population!(t)
+    return _lin_track_end!(sim, cells, t, GrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t))
 end
 
 function run_model_core_abm(model::ResPop_ABM, state::ResPopABMState, sim::ABMSimParams;
@@ -277,7 +193,7 @@ function run_model_core_abm(model::ResPop_ABM, state::ResPopABMState, sim::ABMSi
     return _core_grow_kill_abm!(state.cells, model.params, sim; treat = treat, neutral_tracker = neutral_tracker, instant_kill = instant_kill)
 end
 
-function grow_kill_lin_kmc!(cells::Vector{CancerCell},
+function grow_kill_lin_kmc!(cells::DenseCells{3},
     b::Float64, d::Float64,
     mu::Float64, sig::Float64, del::Float64, al::Float64,
     Dc::Float64, k::Float64, psi::Float64,

@@ -277,3 +277,296 @@ function extend_with_dead_cells!(cells, Nbuff::Int64, make_dead_cell::Function)
         append!(cells, [make_dead_cell() for _ in 1:(Nbuff - initial_length)])
     end
 end
+
+# Dense ABM storage and mechanical block operations
+# A cell's phenotype is its block position, not a separately stored flag. Only
+# enabled histories have slot-aligned arrays; ordinary runs store barcodes alone.
+struct DenseCell{K}
+    barcode::Float64
+    group::Int
+    muts::Union{Nothing, Vector{Int64}}
+    id::Int64
+end
+
+function Base.getproperty(cell::DenseCell{K}, name::Symbol) where {K}
+    g = getfield(cell, :group)
+    name === :alive && return true
+    name === :R && return K == 3 ? g == 2 : K == 4 ? g == 4 : g in (3, 4)
+    name === :E && K != 4 && return K == 3 ? g == 3 : g in (5, 6)
+    name === :DS && K == 4 && return g == 2
+    name === :DR && K == 4 && return g == 3
+    name === :EG && K == 6 && return iseven(g)
+    return getfield(cell, name)
+end
+
+Base.propertynames(::DenseCell{3}) = (:barcode, :group, :muts, :id, :alive, :R, :E)
+Base.propertynames(::DenseCell{4}) = (:barcode, :group, :muts, :id, :alive, :R, :DS, :DR)
+Base.propertynames(::DenseCell{6}) = (:barcode, :group, :muts, :id, :alive, :R, :E, :EG)
+
+mutable struct DenseCells{K, C} <: AbstractVector{DenseCell{K}}
+    barcode::Vector{Float64}
+    counts::C
+    mutations::Union{Nothing, Vector{Union{Nothing, Vector{Int64}}}}
+    ids::Union{Nothing, Vector{Int64}}
+end
+
+# Named phenotype counts and their group order are defined in each model family.
+@inline _dense_count(c::DenseCells, g) = _phenotype_count(c.counts, g)
+@inline _dense_end(c::DenseCells, g) = sum((_dense_count(c, k) for k in 1:g); init = 0)
+@inline _dense_start(c::DenseCells, g) = _dense_end(c, g - 1) + 1
+@inline _dense_population(c::DenseCells{K}) where {K} = _dense_end(c, K)
+@inline _dense_increment!(c, g, n) = _set_phenotype_count!(c.counts, g, _dense_count(c, g) + n)
+Base.IndexStyle(::Type{<:DenseCells}) = IndexLinear()
+Base.size(c::DenseCells) = (_dense_population(c),)
+Base.length(c::DenseCells) = _dense_population(c)
+
+@inline function _dense_group(c::DenseCells{K}, i) where {K}
+    stop = 0
+    for g in 1:K
+        stop += _dense_count(c, g)
+        i <= stop && return g
+    end
+    throw(BoundsError(c, i))
+end
+
+@inline function _dense_payload(c::DenseCells{K}, i, g) where {K}
+    DenseCell{K}(c.barcode[i], g,
+        c.mutations === nothing ? nothing : c.mutations[i],
+        c.ids === nothing ? 0 : c.ids[i])
+end
+
+@inline function Base.getindex(c::DenseCells, i::Int)
+    @boundscheck checkbounds(c, i)
+    _dense_payload(c, i, _dense_group(c, i))
+end
+
+@inline function _dense_store!(c::DenseCells, i, cell::DenseCell)
+    c.barcode[i] = cell.barcode
+    c.mutations === nothing || (c.mutations[i] = cell.muts)
+    c.ids === nothing || (c.ids[i] = cell.id)
+    nothing
+end
+
+@inline function _dense_move!(c::DenseCells, to, from)
+    c.barcode[to] = c.barcode[from]
+    c.mutations === nothing || (c.mutations[to] = c.mutations[from])
+    c.ids === nothing || (c.ids[to] = c.ids[from])
+    nothing
+end
+
+@inline function _dense_clear!(c::DenseCells, i)
+    c.mutations === nothing || (c.mutations[i] = nothing)
+    c.ids === nothing || (c.ids[i] = 0)
+    nothing
+end
+
+function _empty_dense_like(c::DenseCells{K}, capacity::Int = 0) where {K}
+    counts = deepcopy(c.counts)
+    for g in 1:K
+        _set_phenotype_count!(counts, g, 0)
+    end
+    muts = c.mutations === nothing ? nothing : fill!(Vector{Union{Nothing, Vector{Int64}}}(undef, capacity), nothing)
+    ids = c.ids === nothing ? nothing : zeros(Int64, capacity)
+    DenseCells{K, typeof(counts)}(Vector{Float64}(undef, capacity), counts, muts, ids)
+end
+
+@inline function _dense_insert!(c::DenseCells{K}, g, cell::DenseCell) where {K}
+    length(c) < length(c.barcode) || error("ABM core loop has no available birth slots; increase Nbuff.")
+    # Move one cell from each later block, rather than shifting whole blocks.
+    for k in K:-1:(g + 1)
+        _dense_count(c, k) > 0 && _dense_move!(c, _dense_end(c, k) + 1, _dense_start(c, k))
+    end
+    _dense_store!(c, _dense_end(c, g) + 1, cell)
+    _dense_increment!(c, g, 1)
+    nothing
+end
+
+@inline function _dense_delete!(c::DenseCells{K}, g, i) where {K}
+    old_N = length(c)
+    _dense_move!(c, i, _dense_end(c, g))
+    for k in (g + 1):K
+        _dense_count(c, k) > 0 && _dense_move!(c, _dense_end(c, k - 1), _dense_end(c, k))
+    end
+    _dense_increment!(c, g, -1)
+    _dense_clear!(c, old_N)
+    nothing
+end
+
+@inline function _dense_convert!(c::DenseCells{K}, from, to, i) where {K}
+    cell = _dense_payload(c, i, from)
+    _dense_delete!(c, from, i)
+    _dense_insert!(c, to, cell)
+    nothing
+end
+
+function _dense_select(c::DenseCells, indices)
+    result = _empty_dense_like(c, length(indices))
+    for i in indices
+        checkbounds(c, i)
+        g = _dense_group(c, i)
+        _dense_insert!(result, g, _dense_payload(c, i, g))
+    end
+    result
+end
+Base.getindex(c::DenseCells, indices::AbstractVector{<:Integer}) = _dense_select(c, indices)
+Base.getindex(c::DenseCells, mask::AbstractVector{Bool}) = _dense_select(c, findall(mask))
+Base.copy(c::DenseCells) = _dense_select(c, 1:length(c))
+alive_cells(c::DenseCells) = c
+n_alive(c::DenseCells) = length(c)
+order_cells!(c::DenseCells, make_dead_cell::Function) = c
+
+function extend_with_dead_cells!(c::DenseCells, capacity::Int64, make_dead_cell::Function)
+    old = length(c.barcode)
+    capacity <= old && return nothing
+    resize!(c.barcode, capacity)
+    if c.mutations !== nothing
+        resize!(c.mutations, capacity)
+        fill!(view(c.mutations, old + 1:capacity), nothing)
+    end
+    if c.ids !== nothing
+        resize!(c.ids, capacity)
+        fill!(view(c.ids, old + 1:capacity), 0)
+    end
+    nothing
+end
+
+function StatsBase.sample(c::DenseCells{K}, n::Integer; replace::Bool = false) where {K}
+    replace && throw(ArgumentError("Dense ABM cell sampling requires replace=false."))
+    0 <= n <= length(c) || throw(ArgumentError("Requested sample exceeds the live population."))
+    draws = multivariate_hypergeometric_draw([_dense_count(c, g) for g in 1:K], n)
+    result = _empty_dense_like(c, Int(n))
+    for g in 1:K
+        first = _dense_start(c, g)
+        # Partial Fisher-Yates sampling keeps phenotype membership unchanged and
+        # avoids constructing a population-sized index/permutation vector.
+        for j in 1:draws[g]
+            target = first + j - 1
+            source = rand(target:_dense_end(c, g))
+            payload = _dense_payload(c, target, g)
+            _dense_move!(c, target, source)
+            _dense_store!(c, source, payload)
+            _dense_insert!(result, g, _dense_payload(c, target, g))
+        end
+    end
+    result
+end
+
+function _dense_split!(c::DenseCells{K}, seed::Int, n_rep::Int) where {K}
+    n_rep * seed <= length(c) || error("Not enough cells for $n_rep replicate batches of size $seed.")
+    batches = Vector{typeof(c)}(undef, n_rep)
+    for rep in 1:n_rep
+        batch = _empty_dense_like(c, seed)
+        draws = multivariate_hypergeometric_draw([_dense_count(c, g) for g in 1:K], seed)
+        for g in 1:K, j in 1:draws[g]
+            i = rand(_dense_start(c, g):_dense_end(c, g))
+            _dense_insert!(batch, g, _dense_payload(c, i, g))
+            _dense_delete!(c, g, i)
+        end
+        batches[rep] = batch
+    end
+    batches
+end
+
+function _dense_filter!(keep::F, c::DenseCells{K}) where {F, K}
+    original_counts = ntuple(g -> _dense_count(c, g), K)
+    read_offset = 0
+    write_pos = 1
+    for g in 1:K
+        survivors = 0
+        for i in (read_offset + 1):(read_offset + original_counts[g])
+            cell = _dense_payload(c, i, g)
+            if keep(cell)
+                _dense_store!(c, write_pos, cell)
+                write_pos += 1
+                survivors += 1
+            end
+        end
+        read_offset += original_counts[g]
+        _set_phenotype_count!(c.counts, g, survivors)
+    end
+    for i in write_pos:sum(original_counts)
+        _dense_clear!(c, i)
+    end
+    c
+end
+
+function _seed_neutral_mutations!(c::DenseCells, abm::ABMParams)
+    abm.neutral_mut || return nothing
+    c.mutations = fill!(Vector{Union{Nothing, Vector{Int64}}}(undef, length(c.barcode)), nothing)
+    for i in 1:length(c)
+        c.mutations[i] = collect(Int64, 1:abm.clonal_mut)
+    end
+    nothing
+end
+
+function _neutral_tracker(abm::ABMParams, c::DenseCells)
+    tracker = _neutral_tracker(abm)
+    tracker === nothing && return nothing
+    c.mutations === nothing && _seed_neutral_mutations!(c, abm)
+    for i in 1:length(c)
+        muts = c.mutations[i]
+        muts === nothing && error("Neutral mutation tracking requires initialized live histories.")
+        isempty(muts) || (tracker.next_id = max(tracker.next_id, maximum(muts) + 1))
+    end
+    tracker
+end
+
+_dense_daughter_mutations(muts, ::Nothing) = nothing
+function _dense_daughter_mutations(muts, tracker::NeutralMutationTracker)
+    muts === nothing && error("Neutral mutation tracking requires initialized live histories.")
+    inherited = copy(muts)
+    n_new = rand(tracker.poisson)
+    n_new <= typemax(Int64) - tracker.next_id || error("Neutral mutation IDs exhausted Int64 capacity.")
+    append!(inherited, tracker.next_id:(tracker.next_id + n_new - 1))
+    tracker.next_id += n_new
+    inherited
+end
+
+# Piecewise-constant exposure preserves the existing nearest-table selection,
+# including duplicate samples and final-bin behavior. Observation marks never
+# split an exponential draw; only a change in biological activity restarts it.
+struct ABMExposure
+    stops::Vector{Float64}
+    drug::Vector{Float64}
+    resistance::Vector{Float64}
+end
+
+function _abm_exposure(sim, params, treat)
+    !treat && return ABMExposure([sim.tmax], [0.0], [0.0])
+    table = drug_treat_concs(sim.tmax, params.k, params.Dc, sim.treat_ons, sim.treat_offs, sim.dt_save_at)
+    times = table["t"]
+    bounds = Float64[sim.t0, sim.tmax]
+    for i in eachindex(times)
+        sim.t0 < times[i] < sim.tmax && push!(bounds, times[i])
+        if i < length(times)
+            midpoint = times[i] + (times[i + 1] - times[i]) / 2
+            sim.t0 < midpoint < sim.tmax && push!(bounds, midpoint)
+        end
+    end
+    sort!(unique!(bounds))
+    stops, drugs, resistance = Float64[], Float64[], Float64[]
+    for i in 1:(length(bounds) - 1)
+        index = find_closest((bounds[i] + bounds[i + 1]) / 2, times)
+        drug, gamma = table["dconc"][index], table["rconc"][index]
+        if !isempty(drugs) && drugs[end] == drug && resistance[end] == gamma
+            stops[end] = bounds[i + 1]
+        else
+            push!(stops, bounds[i + 1])
+            push!(drugs, drug)
+            push!(resistance, gamma)
+        end
+    end
+    ABMExposure(stops, drugs, resistance)
+end
+
+@inline function _abm_choose_event(activities, total)
+    threshold = rand() * total
+    for i in eachindex(activities)
+        threshold < activities[i] && return i
+        threshold -= activities[i]
+    end
+    for i in reverse(eachindex(activities))
+        activities[i] > 0 && return i
+    end
+    error("No positive ABM event activity.")
+end

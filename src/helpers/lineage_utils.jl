@@ -1,3 +1,18 @@
+"""Assign root IDs to the dense live prefix, retaining one historical root record."""
+function _init_dense_lineage_state!(cells::DenseCells, phenotype_label::F, t0::Float64;
+    start_id::Int64 = 1) where {F}
+    start_id > 0 || throw(ArgumentError("start_id must be > 0; zero is reserved for absent lineage ids."))
+    cells.ids = zeros(Int64, length(cells.barcode))
+    records = LineageRecord[]
+    next_id = start_id
+    for i in eachindex(cells)
+        cells.ids[i] = next_id
+        push!(records, LineageRecord(next_id, 0, t0, "ROOT", phenotype_label(cells[i]), cells.barcode[i]))
+        next_id += 1
+    end
+    return next_id, records
+end
+
 """Assign root ids and lineage records to live EvBC cells and reset dead-cell metadata."""
 function _init_lineage_state!(cells, phenotype_label::F, t0::Float64;
     start_id::Int64 = 1) where {F}

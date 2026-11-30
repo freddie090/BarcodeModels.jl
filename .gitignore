@@ -45,3 +45,7 @@ test/replicate_buffer_validation/
 scripts/
 test/lin_tracking.jl
 test/lin_tracking_validation/
+/validation/
+/pdf_summaries/
+test/dense_abm_implementation.jl
+test/dense_abm_regression.jl

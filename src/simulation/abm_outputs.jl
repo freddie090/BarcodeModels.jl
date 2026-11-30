@@ -113,6 +113,16 @@ function join_dfs(dfs::Vector{DataFrame}, colname::String)
 end
 
 """Count barcode abundances in the supplied cells."""
+function get_counts(cells::DenseCells, rep_name::String)
+    counts = Dict{Float64, Int64}()
+    for i in 1:length(cells)
+        bc = cells.barcode[i]
+        counts[bc] = get(counts, bc, 0) + 1
+    end
+    barcodes = sort!(collect(keys(counts)))
+    return DataFrame(:bc => barcodes, Symbol(rep_name) => Int64[counts[bc] for bc in barcodes])
+end
+
 function get_counts(cells, rep_name::String)
     if length(cells) == 0
         df = DataFrame(bc = Float64[], n = Int64[])
@@ -298,14 +308,18 @@ function _record_resdmg_abm_outputs!(kmc_out, cells, rep::Int64, curr_P::Int64,
 end
 
 """Phenotype-by-barcode counts for the InVivo ABM, collapsed across EG states."""
-function get_pheno_counts(cells::AbstractVector{InVivoCancerCell}, rep_name::String)
-    live = alive_cells(cells)
-    barcodes = sort(unique(cell.barcode for cell in live))
+function get_pheno_counts(cells::DenseCells{6}, rep_name::String)
+    # Aggregate once per readout instead of rescanning all cells for every
+    # barcode. EG membership is collapsed into the existing S/R/E columns.
+    counts = Dict{Float64, NTuple{3, Int64}}()
+    for cell in cells
+        nS, nR, nE = get(counts, cell.barcode, (0, 0, 0))
+        counts[cell.barcode] = (nS + (!cell.R && !cell.E), nR + cell.R, nE + cell.E)
+    end
+    barcodes = sort!(collect(keys(counts)))
     out = DataFrame(bc = barcodes)
-    for label in ("S", "R", "E")
-        out[!, Symbol(rep_name, "_", label)] = [count(cell -> cell.barcode == bc &&
-            (label == "E" ? cell.E : label == "R" ? cell.R && !cell.E : !cell.R && !cell.E), live)
-            for bc in barcodes]
+    for (i, label) in enumerate(("S", "R", "E"))
+        out[!, Symbol(rep_name, "_", label)] = Int64[counts[bc][i] for bc in barcodes]
     end
     return out
 end

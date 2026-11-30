@@ -1,15 +1,7 @@
 # Standard ABM types and setup
 
-mutable struct ResDmgCell
-    barcode::Float64
-    DS::Bool
-    DR::Bool
-    R::Bool
-    alive::Bool
-    muts::Union{Nothing, Vector{Int64}}
-end
-
-ResDmgCell(barcode, DS, DR, R, alive) = ResDmgCell(barcode, DS, DR, R, alive, nothing)
+# Read-only cell summaries; the population itself uses dense phenotype blocks.
+const ResDmgCell = DenseCell{4}
 
 mutable struct ResDmgPhenoCounts
     Scount::Int64
@@ -29,67 +21,56 @@ mutable struct ResDmgGrowOut
     fin_t::Float64
 end
 
-mutable struct ResDmgABMState
-    cells::Vector{ResDmgCell}
+mutable struct ResDmgABMState{C<:DenseCells{4}}
+    cells::C
 end
 
-make_dead_resdmg_cell() = ResDmgCell(0.0, false, false, false, false)
+make_dead_resdmg_cell() = nothing
+
+@inline function _phenotype_count(counts::ResDmgPhenoCounts, g::Int)
+    g == 1 && return counts.Scount
+    g == 2 && return counts.DScount
+    g == 3 && return counts.DRcount
+    g == 4 && return counts.Rcount
+    throw(BoundsError(counts, g))
+end
+
+@inline function _set_phenotype_count!(counts::ResDmgPhenoCounts, g::Int, n::Int)
+    g == 1 && return (counts.Scount = n)
+    g == 2 && return (counts.DScount = n)
+    g == 3 && return (counts.DRcount = n)
+    g == 4 && return (counts.Rcount = n)
+    throw(BoundsError(counts, g))
+end
 
 function seed_resdmg_cells(N::Int64, rho::Float64, Nbuff::Int64;
     skew_lib::Bool = false, use_lib_probs::Bool = false, bc_unif::Float64 = 0.0,
     Nbc::Int64 = 0, bc_probs = Float64[])
-
-    cells = Vector{ResDmgCell}(undef, max(N, Nbuff))
-
-    samp_bcs = _sample_initial_barcodes(N;
-        skew_lib = skew_lib, use_lib_probs = use_lib_probs, bc_unif = bc_unif,
-        Nbc = Nbc, bc_probs = bc_probs)
-
-    for i in 1:N
-        cells[i] = ResDmgCell(samp_bcs[i], false, false, false, true)
+    nR = round(Int, rho * N)
+    counts = ResDmgPhenoCounts(N - nR, 0, 0, nR)
+    cells = DenseCells{4, ResDmgPhenoCounts}(Vector{Float64}(undef, max(N, Nbuff)), counts, nothing, nothing)
+    barcodes = _sample_initial_barcodes(N; skew_lib, use_lib_probs, bc_unif, Nbc, bc_probs)
+    copyto!(cells.barcode, 1, barcodes, 1, N)
+    # Uniform barcode assignment to fixed-size phenotype blocks preserves the
+    # original random resistant-cell assignment, including repeated barcodes.
+    for i in N:-1:2
+        j = rand(1:i)
+        cells.barcode[i], cells.barcode[j] = cells.barcode[j], cells.barcode[i]
     end
-
-    if rho > 0.0
-        nR = Int64(round(rho * N))
-        R_cells = sample(1:N, nR, replace = false)
-        for i in 1:nR
-            cells[R_cells[i]].R = true
-        end
-    end
-
-    if Nbuff > N
-        for i in (N + 1):Nbuff
-            cells[i] = make_dead_resdmg_cell()
-        end
-    end
-
     return cells
 end
 
 # EvBC types and setup
 
-mutable struct ResDmgCellEvBC
-    barcode::Float64
-    DS::Bool
-    DR::Bool
-    R::Bool
-    alive::Bool
-    id::Int64
-    parent_id::Int64
-    birth_time::Float64
-    muts::Union{Nothing, Vector{Int64}}
-end
+const ResDmgCellEvBC = DenseCell{4}
 
-ResDmgCellEvBC(barcode, DS, DR, R, alive, id, parent_id, birth_time) =
-    ResDmgCellEvBC(barcode, DS, DR, R, alive, id, parent_id, birth_time, nothing)
-
-mutable struct ResDmgABMEvBCState
-    cells::Vector{ResDmgCellEvBC}
+mutable struct ResDmgABMEvBCState{C<:DenseCells{4}}
+    cells::C
     next_cell_id::Int64
     lineage_records::Vector{LineageRecord}
 end
 
-make_dead_resdmg_cell_evbc() = ResDmgCellEvBC(0.0, false, false, false, false, 0, 0, -1.0)
+make_dead_resdmg_cell_evbc() = nothing
 
 function _resdmg_pheno_label(cell::ResDmgCellEvBC)
     if cell.DS
@@ -102,23 +83,18 @@ function _resdmg_pheno_label(cell::ResDmgCellEvBC)
     return "S"
 end
 
-_lineage_phenotypes(cells::AbstractVector{ResDmgCellEvBC}) =
-    Dict{Int64, String}(cell.id => _resdmg_pheno_label(cell) for cell in cells if cell.alive && cell.id > 0)
+_lineage_phenotypes(cells::DenseCells{4}) = cells.ids === nothing ? nothing :
+    Dict{Int64, String}(cell.id => _resdmg_pheno_label(cell) for cell in cells)
 
 """Initialise root lineage records using the model phenotype labels."""
-function _init_lineage_state!(cells::Vector{ResDmgCellEvBC}, t0::Float64 = 0.0;
+function _init_lineage_state!(cells::DenseCells{4}, t0::Float64 = 0.0;
     start_id::Int64 = 1)
-    return _init_lineage_state!(cells, _resdmg_pheno_label, t0; start_id = start_id)
+    return _init_dense_lineage_state!(cells, _resdmg_pheno_label, t0; start_id)
 end
 
-function _to_evbc_cells(cells::Vector{ResDmgCell}; t0::Float64 = 0.0, start_id::Int64 = 1)
-    evbc_cells = Vector{ResDmgCellEvBC}(undef, length(cells))
-    for i in eachindex(cells)
-        c = cells[i]
-        evbc_cells[i] = ResDmgCellEvBC(c.barcode, c.DS, c.DR, c.R, c.alive, 0, 0, c.alive ? t0 : -1.0)
-        evbc_cells[i].muts = c.muts === nothing ? nothing : copy(c.muts)
-    end
-    next_cell_id, lineage_records = _init_lineage_state!(evbc_cells, t0; start_id = start_id)
-    return evbc_cells, next_cell_id, lineage_records
+function _to_evbc_cells(cells::DenseCells{4}; t0::Float64 = 0.0, start_id::Int64 = 1)
+    # Ownership transfers from the standard expansion population. No second
+    # population-sized barcode or mutation-history copy is needed.
+    next_cell_id, lineage_records = _init_lineage_state!(cells, t0; start_id)
+    return cells, next_cell_id, lineage_records
 end
-

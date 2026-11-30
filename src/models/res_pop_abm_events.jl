@@ -1,96 +1,42 @@
 # Standard ABM birth and shared events
+# Group order is 1=S, 2=R, 3=E. A coupled birth changes the additional
+# daughter's phenotype; independent conversion moves the existing cell.
 
-"""Apply a ResPop ABM birth with a possible daughter phenotype change."""
-function birth_mutate_event!(cell_arr,
-    cell_pos::Int64, birth_pos::Int64,
-    mu::Float64, sig::Float64, al::Float64,
-    phen_counts)
-
-    if cell_pos <= 0 || cell_pos > length(cell_arr) || birth_pos <= 0 || birth_pos > length(cell_arr)
-        throw(ArgumentError("Invalid cell position or birth position"))
+function birth_mutate_event!(cells::DenseCells{3}, cell_pos::Int64,
+    mu::Float64, sig::Float64, al::Float64, phen_counts::PhenoCounts;
+    neutral_tracker = nothing)
+    length(cells) < length(cells.barcode) || error("ABM core loop has no available birth slots; increase Nbuff.")
+    mother = cells[cell_pos]
+    g = mother.group
+    daughter = g
+    outcome = rand()
+    if g == 1 && outcome < mu
+        daughter = 2
+    elseif g == 2
+        daughter = outcome < sig ? 1 : outcome < sig + al ? 3 : 2
     end
-
-    cell_arr[birth_pos].barcode = cell_arr[cell_pos].barcode
-    cell_arr[birth_pos].R = cell_arr[cell_pos].R
-    cell_arr[birth_pos].E = cell_arr[cell_pos].E
-    cell_arr[birth_pos].alive = true
-
-    mut_p = rand()
-
-    if cell_arr[birth_pos].E
-        phen_counts.Ecount += 1
-    elseif cell_arr[birth_pos].R
-        if mut_p < sig
-            cell_arr[birth_pos].R = false
-            phen_counts.Scount += 1
-        elseif sig <= mut_p < (sig + al)
-            cell_arr[birth_pos].R = false
-            cell_arr[birth_pos].E = true
-            phen_counts.Ecount += 1
-        else
-            phen_counts.Rcount += 1
-        end
-    else
-        if mu > mut_p
-            cell_arr[birth_pos].R = true
-            phen_counts.Rcount += 1
-        else
-            phen_counts.Scount += 1
-        end
-    end
+    mutations = _dense_daughter_mutations(mother.muts, neutral_tracker)
+    _dense_insert!(cells, daughter, DenseCell{3}(mother.barcode, daughter, mutations, 0))
+    nothing
 end
 
-# Independent conversion changes phenotype only, retaining barcode and cell identity.
-# AbstractVector also serves the existing EvBC cell workflow.
-function respop_S_to_R_transition_event!(cells::AbstractVector, cell_pos::Int64,
-    phen_counts::PhenoCounts)
-    cell = cells[cell_pos]
-    cell.alive && !cell.R && !cell.E || return
-    cell.R = true
-    phen_counts.Scount -= 1
-    phen_counts.Rcount += 1
+# Independent conversions preserve barcode, history and lineage identity.
+function respop_S_to_R_transition_event!(cells::DenseCells{3}, cell_pos::Int64, phen_counts)
+    _dense_convert!(cells, 1, 2, cell_pos)
+end
+function respop_R_to_S_transition_event!(cells::DenseCells{3}, cell_pos::Int64, phen_counts)
+    _dense_convert!(cells, 2, 1, cell_pos)
+end
+function respop_R_to_E_transition_event!(cells::DenseCells{3}, cell_pos::Int64, phen_counts)
+    _dense_convert!(cells, 2, 3, cell_pos)
 end
 
-function respop_R_to_S_transition_event!(cells::AbstractVector, cell_pos::Int64,
-    phen_counts::PhenoCounts)
-    cell = cells[cell_pos]
-    cell.alive && cell.R && !cell.E || return
-    cell.R = false
-    phen_counts.Rcount -= 1
-    phen_counts.Scount += 1
+function death_event!(cells::DenseCells, cell_pos::Int64, phen_counts)
+    _dense_delete!(cells, _dense_group(cells, cell_pos), cell_pos)
 end
-
-function respop_R_to_E_transition_event!(cells::AbstractVector, cell_pos::Int64,
-    phen_counts::PhenoCounts)
-    cell = cells[cell_pos]
-    cell.alive && cell.R && !cell.E || return
-    cell.R = false
-    cell.E = true
-    phen_counts.Rcount -= 1
-    phen_counts.Ecount += 1
-end
-
-"""Mark a ResPop-family ABM cell dead and decrement its phenotype count."""
-function death_event!(cell_arr, cell_pos::Int64, phen_counts)
-    if cell_pos <= 0 || cell_pos > length(cell_arr)
-        throw(ArgumentError("Invalid cell position"))
-    end
-
-    cell_arr[cell_pos].alive = false
-
-    if cell_arr[cell_pos].E
-        phen_counts.Ecount -= 1
-    elseif cell_arr[cell_pos].R
-        phen_counts.Rcount -= 1
-    else
-        phen_counts.Scount -= 1
-    end
-end
-
-# Instantaneous treatment events (standard ABM and EvBC)
 
 """Apply one instantaneous kill, preserving survivor metadata and lineage records."""
-function _instant_kill_event!(cells, phen_counts::PhenoCounts, live_vec, dead_vec,
+function _instant_kill_event!(cells::DenseCells{3}, phen_counts::PhenoCounts,
     event::InstantKillState)
     event.applied && error("Instantaneous killing event has already been applied.")
     abm = event.settings
@@ -103,20 +49,13 @@ function _instant_kill_event!(cells, phen_counts::PhenoCounts, live_vec, dead_ve
     event.N_before = n_alive(cells)
     event.alive_at_Tx = _instant_kill_lineage_ids(cells)
     event.pheno_at_Tx = _lineage_phenotypes(cells)
-    killed = 0
-    for i in eachindex(cells)
-        cell = cells[i]
-        cell.alive || continue
+    _dense_filter!(cells) do cell
         resistant = abm.inst_kill_mode == "phenotype" ? cell.R || cell.E :
             abm.inst_kill_mode == "neutral_mutation" ? event.mutation_id in cell.muts : false
-        p = abm.inst_drug_kill_prob * (resistant ? 1.0 - abm.inst_R_strength : 1.0)
-        if p == 1.0 || (p > 0.0 && rand() < p)
-            death_event!(cells, i, phen_counts)
-            live_vec[i] = 0
-            dead_vec[i] = 1
-            killed += 1
-        end
+        probability = abm.inst_drug_kill_prob * (resistant ? 1.0 - abm.inst_R_strength : 1.0)
+        !(probability == 1.0 || (probability > 0.0 && rand() < probability))
     end
+    killed = event.N_before - length(cells)
     event.N_killed = killed
     event.N_after = event.N_before - killed
     event.alive_post_Tx = _instant_kill_lineage_ids(cells)
@@ -125,7 +64,7 @@ function _instant_kill_event!(cells, phen_counts::PhenoCounts, live_vec, dead_ve
 end
 
 """Record both sides of the instantaneous discontinuity at its exact time."""
-function _record_instant_kill!(cells, phen_counts, live_vec, dead_vec, event,
+function _record_instant_kill!(cells, phen_counts, event,
     sim, Nvec, tvec, Svec, Rvec, Evec, Pvec; time::Float64 = event.settings.inst_kill_time)
     _lin_track_until!(sim.lin_tracker, cells, time, sim.Passage)
     tracker = sim.lin_tracker
@@ -136,7 +75,7 @@ function _record_instant_kill!(cells, phen_counts, live_vec, dead_vec, event,
     push!(Rvec, phen_counts.Rcount)
     push!(Evec, phen_counts.Ecount)
     push!(Pvec, sim.Passage)
-    Nt = _instant_kill_event!(cells, phen_counts, live_vec, dead_vec, event)
+    Nt = _instant_kill_event!(cells, phen_counts, event)
     tracker === nothing || _lin_track_snapshot!(tracker, cells, tracker.offset + time, sim.Passage, "post_treatment")
     event.time = time
     push!(Nvec, Nt)
@@ -151,64 +90,29 @@ end
 # EvBC birth event
 
 function _birth_mutate_event_evbc!(state::ResPopABMEvBCState,
-    cell_pos::Int64, birth_pos::Int64,
-    mu::Float64, sig::Float64, al::Float64,
-    phen_counts::PhenoCounts,
-    curr_t::Float64)
-
-    cell_arr = state.cells
-    if cell_pos <= 0 || cell_pos > length(cell_arr) || birth_pos <= 0 || birth_pos > length(cell_arr)
-        throw(ArgumentError("Invalid cell position or birth position"))
+    cell_pos::Int64, mu::Float64, sig::Float64, al::Float64,
+    phen_counts::PhenoCounts, curr_t::Float64; neutral_tracker = nothing)
+    cells = state.cells
+    length(cells) < length(cells.barcode) || error("ABM core loop has no available birth slots; increase Nbuff.")
+    mother = cells[cell_pos]
+    mother_pheno = _respop_pheno_label(mother)
+    outcome = rand()
+    daughter = mother.group
+    if daughter == 1 && outcome < mu
+        daughter = 2
+    elseif daughter == 2
+        daughter = outcome < sig ? 1 : outcome < sig + al ? 3 : 2
     end
-
-    mother_id = cell_arr[cell_pos].id
-    mother_barcode = cell_arr[cell_pos].barcode
-    mother_R = cell_arr[cell_pos].R
-    mother_E = cell_arr[cell_pos].E
-    mother_pheno = _respop_pheno_label(cell_arr[cell_pos])
-
     daughter_a_id = state.next_cell_id
-    cell_arr[cell_pos].id = daughter_a_id
-    cell_arr[cell_pos].parent_id = mother_id
-    cell_arr[cell_pos].birth_time = curr_t
-    push!(state.lineage_records, LineageRecord(daughter_a_id, mother_id, curr_t, mother_pheno, mother_pheno, mother_barcode))
-    state.next_cell_id += 1
-
-    cell_arr[birth_pos].barcode = mother_barcode
-    cell_arr[birth_pos].R = mother_R
-    cell_arr[birth_pos].E = mother_E
-    cell_arr[birth_pos].alive = true
-    daughter_b_id = state.next_cell_id
-    cell_arr[birth_pos].id = daughter_b_id
-    cell_arr[birth_pos].parent_id = mother_id
-    cell_arr[birth_pos].birth_time = curr_t
-
-    mut_p = rand()
-
-    if cell_arr[birth_pos].E
-        phen_counts.Ecount += 1
-    elseif cell_arr[birth_pos].R
-        if mut_p < sig
-            cell_arr[birth_pos].R = false
-            phen_counts.Scount += 1
-        elseif sig <= mut_p < (sig + al)
-            cell_arr[birth_pos].R = false
-            cell_arr[birth_pos].E = true
-            phen_counts.Ecount += 1
-        else
-            phen_counts.Rcount += 1
-        end
-    else
-        if mu > mut_p
-            cell_arr[birth_pos].R = true
-            phen_counts.Rcount += 1
-        else
-            phen_counts.Scount += 1
-        end
-    end
-
-    child_pheno = _respop_pheno_label(cell_arr[birth_pos])
-    push!(state.lineage_records, LineageRecord(daughter_b_id, mother_id, curr_t, mother_pheno, child_pheno, cell_arr[birth_pos].barcode))
-    state.next_cell_id += 1
+    daughter_b_id = daughter_a_id + 1
+    mutations = _dense_daughter_mutations(mother.muts, neutral_tracker)
+    # Replace the mother with daughter A before any block moves. Daughter B's
+    # captured payload remains valid even when its block precedes the mother.
+    _dense_store!(cells, cell_pos, DenseCell{3}(mother.barcode, mother.group, mother.muts, daughter_a_id))
+    child = DenseCell{3}(mother.barcode, daughter, mutations, daughter_b_id)
+    _dense_insert!(cells, daughter, child)
+    push!(state.lineage_records, LineageRecord(daughter_a_id, mother.id, curr_t, mother_pheno, mother_pheno, mother.barcode))
+    push!(state.lineage_records, LineageRecord(daughter_b_id, mother.id, curr_t, mother_pheno, _respop_pheno_label(child), mother.barcode))
+    state.next_cell_id += 2
+    nothing
 end
-

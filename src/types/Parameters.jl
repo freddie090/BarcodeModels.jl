@@ -306,7 +306,11 @@ end
 
 """
 ABM simulation settings. `neutral_mut=true` enables neutral mutation tracking in
-ResPop/ResDmg standard ABM and EvBC. `clonal_mut` (default 0) is shared by all
+ResPop/ResDmg standard ABM and EvBC. `Nbuff` reserves dense cell-slot capacity.
+Positive `t_frac` records populations on a grid spaced by the effective core
+`tmax * t_frac`, anchored at the segment start; zero records accepted events.
+Initial, terminal and discontinuity states retain their actual times.
+`clonal_mut` (default 0) is shared by all
 starting cells; `mut_rate` (default 0.0) is the Poisson mean mutations per division.
 `drug_treatment=false` in the simulation disables all treatment. When it is true,
 `insta_kill=true` selects one instantaneous killing event in ResPop ABM/EvBC only;

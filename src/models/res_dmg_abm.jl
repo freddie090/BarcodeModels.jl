@@ -16,264 +16,157 @@ ResDmg_ABM(params::ResDmgParams; abm::ABMParams = ABMParams()) = ResDmg_ABM(para
 ResDmg_ABM(; abm::ABMParams = ABMParams(), kwargs...) = ResDmg_ABM(ResDmgParams(; kwargs...), abm)
 
 function _core_grow_kill_abm!(
-    cells::Vector{ResDmgCell},
+    cells::DenseCells{4},
     params::ResDmgParams,
     sim::ABMSimParams;
     treat::Bool = false,
     neutral_tracker::Union{Nothing, NeutralMutationTracker} = nothing
 )
     @assert 0.0 <= sim.t_frac <= 1.0 "t_frac must be between 0 and 1."
-    @assert params.drug_effect in RESDMG_DRUG_EFFECTS "drug effect can only take :b, :d, or :c."
     @assert sim.R_real in ["b", "d", "l"] "R_real can only take 'b', 'd' or 'l' as a value."
-
+    @assert sim.drug_effect in RESDMG_DRUG_EFFECTS "Invalid drug effect."
     independent = params.transition_coupling === :independent_rate
     de = sim.drug_effect
     validate_resistant_birth_drug_effect(params, sim.R_real; drug_effect = de)
 
-    lam = params.b - params.d
-    drug_concs = nothing
-    if treat
-        drug_concs = drug_treat_concs(sim.tmax, params.k, params.Dc,
-                                      sim.treat_ons, sim.treat_offs, sim.dt_save_at)
-    end
-
-    # Fixed full-run bounds cover every phenotype, in either coupling mode.
-    bR_bound = sim.R_real == "b" ? params.b - lam * params.del :
-        (sim.R_real == "l" ? params.b * (1 - params.del) : params.b)
-    bmax = max(params.b, bR_bound, 0.0)
-    dR_bound = sim.R_real == "d" ? params.d + lam * params.del : params.d
-    drug_death_bound = treat && de in (:d, :c) ? params.Dc * max(1.0, 1 - params.psi) : 0.0
-    dmax_fixed = max(max(params.d, dR_bound, 0.0) + drug_death_bound, params.d + params.Dc)
-    zetmax = max(params.zet_S, params.zet_R)
-    omemax = treat ? max(params.ome, params.ome * (1 - params.psi)) : 0.0
-    transitionmax = independent ? max(params.mu, params.sig) : 0.0
-    eventmax = bmax + dmax_fixed + zetmax + omemax + transitionmax
-
     t = sim.t0
+    phen_counts = cells.counts
+    Nt = length(cells)
     _lin_track_start!(sim, cells)
-    t_rec_change = sim.tmax * sim.t_frac
-    t_rec = t_rec_change
-    tvec = Float64[t]
-
-    order_cells!(cells, make_dead_resdmg_cell)
-    live_vec = live_positions(cells)
-    dead_vec = dead_positions(cells)
-
-    Nt = n_alive(cells)
-    DScount = Int64(sum(cell -> cell.DS && cell.alive, cells))
-    DRcount = Int64(sum(cell -> cell.DR && cell.alive, cells))
-    Rcount = Int64(sum(cell -> cell.R && cell.alive, cells))
-    Scount = Int64(sum(cell -> !cell.DS && !cell.DR && !cell.R && cell.alive, cells))
-
-    phen_counts = ResDmgPhenoCounts(Scount, DScount, DRcount, Rcount)
-
     Nvec = Int64[Nt]
+    tvec = Float64[t]
     Svec = Int64[phen_counts.Scount]
     DSvec = Int64[phen_counts.DScount]
     DRvec = Int64[phen_counts.DRcount]
     Rvec = Int64[phen_counts.Rcount]
     Pvec = Int64[sim.Passage]
 
-    # A population already at the cap needs no event proposal or clock advance.
-    if Nt >= sim.Nmax
-        return _lin_track_end!(sim, cells, t, ResDmgGrowOut(Nvec, tvec, Svec, DSvec, DRvec, Rvec, Pvec, t))
-    end
-
-    if eventmax == 0.0
-        t = sim.tmax
-        push!(tvec, t)
-        push!(Nvec, Nt)
+    # Population observations use the unchanged pre-event state on a fixed grid.
+    # Mandatory endpoint and cap records retain the exact stopping time.
+    function record_population!(time)
+        if tvec[end] == time && Nvec[end] == length(cells) && Svec[end] == phen_counts.Scount && DSvec[end] == phen_counts.DScount && DRvec[end] == phen_counts.DRcount && Rvec[end] == phen_counts.Rcount
+            return nothing
+        end
+        push!(Nvec, length(cells))
+        push!(tvec, time)
         push!(Svec, phen_counts.Scount)
         push!(DSvec, phen_counts.DScount)
         push!(DRvec, phen_counts.DRcount)
         push!(Rvec, phen_counts.Rcount)
         push!(Pvec, sim.Passage)
+        nothing
     end
 
-    while t <= sim.tmax && eventmax > 0.0
-        Nt > 0 || error("ABM core loop encountered non-positive live population (Nt=$(Nt)).")
+    if Nt == 0 || Nt >= sim.Nmax || t >= sim.tmax
+        return _lin_track_end!(sim, cells, t, ResDmgGrowOut(Nvec, tvec, Svec, DSvec, DRvec, Rvec, Pvec, t))
+    end
 
-        live_pos = rand(1:length(cells))
-
-        while live_vec[live_pos] == 0
-            live_pos = rand(1:length(cells))
-        end
-
-        dmax_window = dmax_fixed
-        ran = rand(Uniform(0, eventmax))
-        denom = eventmax * Nt
-        denom > 0.0 || error("ABM core loop encountered non-positive time-step denominator (rate*Nt=$(denom)).")
-        dt = -log(rand()) / denom
-        t += dt
-        _lin_track_until!(sim.lin_tracker, cells, min(t, sim.tmax), sim.Passage)
-
-        if t >= t_rec
-            push!(Nvec, Nt)
-            push!(tvec, min(t, sim.tmax))
-            push!(Svec, phen_counts.Scount)
-            push!(DSvec, phen_counts.DScount)
-            push!(DRvec, phen_counts.DRcount)
-            push!(Rvec, phen_counts.Rcount)
-            push!(Pvec, sim.Passage)
-            t_rec += t_rec_change
-        end
-
-        if t >= sim.tmax
-            t = sim.tmax
-            break
-        end
-
-        curr_rconc = treat ? curr_rc(t, drug_concs) : 0.0
-
-        if params.del > 0.0
-            if cells[live_pos].R
-                cell_b, cell_d = if sim.R_real == "b"
-                    (params.b - (lam * params.del), params.d)
-                elseif sim.R_real == "d"
-                    (params.b, params.d + (lam * params.del))
-                else
-                    (params.b * (1 - params.del), params.d * (1 - params.del))
-                end
-            else
-                cell_b = params.b
-                cell_d = params.d
-            end
-            cell_b = max(cell_b, 0.0)
-            cell_d = max(cell_d, 0.0)
+    # Undamaged S/R keep their explicit fitness and drug equations. Damaged
+    # cells cannot divide, and their d + Dc mortality persists after withdrawal.
+    function phenotype_rates(drug, gamma)
+        lam = params.b - params.d
+        bS, dS = params.b, params.d
+        bR, dR = if params.del > 0.0
+            sim.R_real == "b" ? (max(params.b - lam * params.del, 0.0), params.d) :
+            sim.R_real == "d" ? (params.b, max(params.d + lam * params.del, 0.0)) :
+            (max(params.b * (1 - params.del), 0.0), max(params.d * (1 - params.del), 0.0))
         else
-            cell_b = params.b
-            cell_d = params.d
+            (params.b, params.d)
         end
-
-        if cells[live_pos].DS || cells[live_pos].DR
-            cell_b = 0.0
-            cell_d = params.d + params.Dc
-        elseif treat
-            curr_dconc = curr_dc(t, drug_concs)
-            if de == :d
-                cell_d += if cells[live_pos].R
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-            elseif de == :b
-                cell_b -= if cells[live_pos].R
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-            elseif de == :c
-                cell_b -= if cells[live_pos].R
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-                if cell_b < 0.0
-                    negative_surplus = abs(cell_b)
-                    cell_b = 0.0
-                    cell_d += negative_surplus
-                end
-            end
-        end
-
-        density_factor = max(1 - Nt / sim.Cc, 0.0)
-        cell_b *= density_factor
-        cell_d *= density_factor
-
         if treat
-            if cells[live_pos].R
-                cell_ome = params.ome * (1 - params.psi) * curr_rconc
-            elseif cells[live_pos].DS || cells[live_pos].DR
-                cell_ome = 0.0
+            protected = drug * (1 - params.psi)
+            if de == :d
+                dS += drug
+                dR += protected
+            elseif de == :b
+                bS -= drug
+                bR -= protected
             else
-                cell_ome = params.ome * curr_rconc
-            end
-        else
-            cell_ome = 0.0
-        end
-
-        cell_ome <= omemax || error("Calculated cell_ome value $(cell_ome) exceeds maximum possible value $(omemax). Check parameter values and drug effect settings.")
-
-        if cells[live_pos].DS
-            cell_zet = params.zet_S
-        elseif cells[live_pos].DR
-            cell_zet = params.zet_R
-        else
-            cell_zet = 0.0
-        end
-
-        cell_zet <= zetmax || error("Calculated cell_zet value $(cell_zet) exceeds maximum possible value $(zetmax). Check parameter values.")
-
-        if ran < cell_b
-            any(!c.alive for c in cells) || error("ABM core loop has no available dead slots for an accepted birth; increase Nbuff.")
-            dead_pos = rand(1:length(cells))
-            while dead_vec[dead_pos] == 0
-                dead_pos = rand(1:length(cells))
-            end
-            resdmg_birth_mutate_event!(cells, live_pos, dead_pos,
-                                       independent ? 0.0 : params.mu, independent ? 0.0 : params.sig,
-                                       phen_counts)
-
-            _inherit_neutral_mutations!(cells[live_pos], cells[dead_pos], neutral_tracker)
-
-            live_vec[dead_pos] = 1
-            dead_vec[dead_pos] = 0
-            Nt += 1
-            if Nt >= sim.Nmax
-                push!(Nvec, Nt)
-                push!(tvec, t)
-                push!(Svec, phen_counts.Scount)
-                push!(DSvec, phen_counts.DScount)
-                push!(DRvec, phen_counts.DRcount)
-                push!(Rvec, phen_counts.Rcount)
-                push!(Pvec, sim.Passage)
-                return _lin_track_end!(sim, cells, t, ResDmgGrowOut(Nvec, tvec, Svec, DSvec, DRvec, Rvec, Pvec, t))
-            end
-        end
-
-        if bmax <= ran < bmax + cell_d
-            resdmg_death_event!(cells, live_pos, phen_counts)
-            live_vec[live_pos] = 0
-            dead_vec[live_pos] = 1
-            Nt -= 1
-        end
-
-        if (bmax + dmax_window) <= ran < (bmax + dmax_window + cell_zet)
-            resdmg_repair_event!(cells, live_pos, phen_counts)
-        end
-
-        if treat && ((bmax + dmax_window + zetmax) <= ran < (bmax + dmax_window + zetmax + cell_ome))
-            resdmg_damage_event!(cells, live_pos, phen_counts)
-        end
-
-        if independent
-            # Fixed, disjoint intervals permit at most one event per proposal.
-            transition_start = bmax + dmax_window + zetmax + omemax
-            if !cells[live_pos].DS && !cells[live_pos].DR
-                if cells[live_pos].R
-                    if transition_start <= ran < transition_start + params.sig
-                        resdmg_R_to_S_transition_event!(cells, live_pos, phen_counts)
-                    end
-                elseif transition_start <= ran < transition_start + params.mu
-                    resdmg_S_to_R_transition_event!(cells, live_pos, phen_counts)
+                bS -= drug
+                bR -= protected
+                if bS < 0.0
+                    dS -= bS
+                    bS = 0.0
+                end
+                if bR < 0.0
+                    dR -= bR
+                    bR = 0.0
                 end
             end
         end
-
-        if Nt <= 0
-            push!(Nvec, Nt)
-            push!(tvec, t)
-            push!(Svec, phen_counts.Scount)
-            push!(DSvec, phen_counts.DScount)
-            push!(DRvec, phen_counts.DRcount)
-            push!(Rvec, phen_counts.Rcount)
-            push!(Pvec, sim.Passage)
-            break
-        end
+        omeS = treat ? params.ome * gamma : 0.0
+        omeR = treat ? params.ome * (1 - params.psi) * gamma : 0.0
+        return bS, dS, bR, dR, params.d + params.Dc, omeS, omeR
     end
 
-    fin_t = round(t, digits = 4)
-    return _lin_track_end!(sim, cells, t, ResDmgGrowOut(Nvec, tvec, Svec, DSvec, DRvec, Rvec, Pvec, fin_t))
+    exposure = _abm_exposure(sim, params, treat)
+    level = 1
+    rates = phenotype_rates(exposure.drug[level], exposure.resistance[level])
+    cadence = sim.tmax * sim.t_frac
+    next_record = sim.t_frac > 0.0 ? t + cadence : Inf
+
+    while t < sim.tmax && Nt > 0
+        # Total activities combine current phenotype counts with per-cell rates.
+        # Independent conversions, damage and repair have no density multiplier.
+        density_factor = max(1 - Nt / sim.Cc, 0.0)
+        gamma = exposure.resistance[level]
+        bS, dS, bR, dR, dD, omeS, omeR = rates
+        activities = (phen_counts.Scount * bS * density_factor,
+            phen_counts.Scount * dS * density_factor,
+            phen_counts.Rcount * bR * density_factor,
+            phen_counts.Rcount * dR * density_factor,
+            phen_counts.DScount * dD * density_factor,
+            phen_counts.DRcount * dD * density_factor,
+            phen_counts.DScount * params.zet_S,
+            phen_counts.DRcount * params.zet_R,
+            phen_counts.Scount * omeS,
+            phen_counts.Rcount * omeR,
+            independent ? phen_counts.Scount * params.mu : 0.0,
+            independent ? phen_counts.Rcount * params.sig : 0.0)
+        total = sum(activities)
+        isfinite(total) && all(a -> isfinite(a) && a >= 0.0, activities) || error("Invalid ABM event activity.")
+        proposed = total > 0.0 ? t - log(rand()) / total : Inf
+        boundary = exposure.stops[level]
+        stop = min(proposed, boundary, sim.tmax)
+        _lin_track_until!(sim.lin_tracker, cells, stop, sim.Passage)
+        while next_record <= stop
+            record_population!(next_record)
+            next_record += cadence
+        end
+        t = stop
+        t >= sim.tmax && break
+        if proposed >= boundary
+            level += 1
+            rates = phenotype_rates(exposure.drug[level], exposure.resistance[level])
+            continue
+        end
+
+        # Select one accepted event, then a uniform cell from its source block.
+        event = _abm_choose_event(activities, total)
+        group = event in (1, 2, 9, 11) ? 1 : event in (3, 4, 10, 12) ? 4 : event in (5, 7) ? 2 : 3
+        cell_pos = rand(_dense_start(cells, group):_dense_end(cells, group))
+        if event in (1, 3)
+            resdmg_birth_mutate_event!(cells, cell_pos,
+                independent ? 0.0 : params.mu, independent ? 0.0 : params.sig, phen_counts; neutral_tracker)
+        elseif event in (2, 4, 5, 6)
+            resdmg_death_event!(cells, cell_pos, phen_counts)
+        elseif event in (7, 8)
+            resdmg_repair_event!(cells, cell_pos, phen_counts)
+        elseif event in (9, 10)
+            resdmg_damage_event!(cells, cell_pos, phen_counts)
+        elseif event == 11
+            resdmg_S_to_R_transition_event!(cells, cell_pos, phen_counts)
+        else
+            resdmg_R_to_S_transition_event!(cells, cell_pos, phen_counts)
+        end
+        Nt = length(cells)
+        if sim.t_frac == 0.0 || Nt == 0 || Nt >= sim.Nmax
+            record_population!(t)
+        end
+        Nt >= sim.Nmax && break
+    end
+    record_population!(t)
+    return _lin_track_end!(sim, cells, t, ResDmgGrowOut(Nvec, tvec, Svec, DSvec, DRvec, Rvec, Pvec, t))
 end
 
 function run_model_core_abm(model::ResDmg_ABM, state::ResDmgABMState, sim::ABMSimParams;
@@ -281,7 +174,7 @@ function run_model_core_abm(model::ResDmg_ABM, state::ResDmgABMState, sim::ABMSi
     return _core_grow_kill_abm!(state.cells, model.params, sim; treat = treat, neutral_tracker = neutral_tracker)
 end
 
-function grow_kill_lin_kmc!(cells::Vector{ResDmgCell},
+function grow_kill_lin_kmc!(cells::DenseCells{4},
     b::Float64, d::Float64,
     mu::Float64, sig::Float64, del::Float64,
     ome::Float64, zet_S::Float64, zet_R::Float64,

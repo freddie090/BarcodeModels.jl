@@ -83,19 +83,15 @@ ResPop_ABM(; abm::ABMParams = ABMParams(), kwargs...) = ResPop_ABM(ResPopParams(
 
 ## ABM Conventions
 
-- ABM cell types are mutable structs because simulations update cell state in place.
-- ABM state structs wrap cell vectors, for example `ResPopABMState`.
-- Maintain the live/dead buffer pattern:
-  - dead-cell constructors such as `make_dead_cell`
-  - `order_cells!`
-  - `extend_with_dead_cells!`
-  - `alive_cells`
+- ABM states wrap dense barcode populations with named phenotype counts. Individual cell summaries are read-only; events update block membership and enabled metadata arrays in place.
+- Keep the three ResPop, four ResDmg and six InVivo groups explicit in family types/setup and local rate/event definitions.
+- Reuse existing capacity, sampling and observation helpers. Reserved inactive slots contain no mutable cell objects; optional histories allocate slot arrays only when enabled.
 - Increase or validate `Nbuff` rather than silently writing past available dead slots.
 - Reuse generic ABM mechanics already in `src/helpers/abm_helpers.jl`; propose any new extraction separately.
 - Keep ResPop/ResDmg standard ABM and EvBC types/setup together in each family's `_abm_types.jl` file, and their events together in `_abm_events.jl`, under `src/models/`.
 - Keep model wrapper types, constructors, simulation cores and legacy wrappers in the existing ABM/EvBC model scripts.
 - Use `!` for event functions and functions that mutate cells, state, counts, or output vectors.
-- Apply the shared buffer and proposal-envelope safeguards in [key_interfaces.md](key_interfaces.md) to both coupling modes and both ABM variants.
+- Apply the dense storage, aggregate-event, treatment-clock and metadata safeguards in [key_interfaces.md](key_interfaces.md) to both coupling modes and all ABM variants.
 
 ## EvBC And Lineage Conventions
 

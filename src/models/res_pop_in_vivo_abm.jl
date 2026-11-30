@@ -13,19 +13,43 @@ end
 ResPopInVivo_ABM(params::ResPopInVivoParams; abm::ABMParams = ABMParams()) = ResPopInVivo_ABM(params, abm)
 ResPopInVivo_ABM(; abm::ABMParams = ABMParams(), kwargs...) = ResPopInVivo_ABM(ResPopInVivoParams(; kwargs...), abm)
 
-mutable struct InVivoCancerCell
-    barcode::Float64
-    R::Bool
-    E::Bool
-    EG::Bool
-    alive::Bool
+# The six named blocks encode both phenotype and inherited EG membership.
+const InVivoCancerCell = DenseCell{6}
+
+mutable struct ResPopInVivoCounts
+    S_EG0::Int64
+    S_EG1::Int64
+    R_EG0::Int64
+    R_EG1::Int64
+    E_EG0::Int64
+    E_EG1::Int64
 end
 
-mutable struct ResPopInVivoABMState
-    cells::Vector{InVivoCancerCell}
+mutable struct ResPopInVivoABMState{C<:DenseCells{6}}
+    cells::C
 end
 
-make_dead_cell_invivo() = InVivoCancerCell(0.0, false, false, false, false)
+make_dead_cell_invivo() = nothing
+
+@inline function _phenotype_count(counts::ResPopInVivoCounts, g::Int)
+    g == 1 && return counts.S_EG0
+    g == 2 && return counts.S_EG1
+    g == 3 && return counts.R_EG0
+    g == 4 && return counts.R_EG1
+    g == 5 && return counts.E_EG0
+    g == 6 && return counts.E_EG1
+    throw(BoundsError(counts, g))
+end
+
+@inline function _set_phenotype_count!(counts::ResPopInVivoCounts, g::Int, n::Int)
+    g == 1 && return (counts.S_EG0 = n)
+    g == 2 && return (counts.S_EG1 = n)
+    g == 3 && return (counts.R_EG0 = n)
+    g == 4 && return (counts.R_EG1 = n)
+    g == 5 && return (counts.E_EG0 = n)
+    g == 6 && return (counts.E_EG1 = n)
+    throw(BoundsError(counts, g))
+end
 
 mutable struct ResPopInVivoGrowOut
     Nvec::Vector{Int64}
@@ -43,337 +67,221 @@ mutable struct ResPopInVivoGrowOut
     E_EG1_vec::Vector{Int64}
 end
 
-function _invivo_abm_pheno_eg_counts(cells::Vector{InVivoCancerCell})
-    nS_EG0 = 0
-    nS_EG1 = 0
-    nR_EG0 = 0
-    nR_EG1 = 0
-    nE_EG0 = 0
-    nE_EG1 = 0
-
-    for cell in cells
-        cell.alive || continue
-        if cell.E
-            if cell.EG
-                nE_EG1 += 1
-            else
-                nE_EG0 += 1
-            end
-        elseif cell.R
-            if cell.EG
-                nR_EG1 += 1
-            else
-                nR_EG0 += 1
-            end
-        else
-            if cell.EG
-                nS_EG1 += 1
-            else
-                nS_EG0 += 1
-            end
-        end
-    end
-
-    return nS_EG0, nS_EG1, nR_EG0, nR_EG1, nE_EG0, nE_EG1
-end
-
-function _push_invivo_abm_pheno_eg_counts!(S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec, cells)
-    nS_EG0, nS_EG1, nR_EG0, nR_EG1, nE_EG0, nE_EG1 = _invivo_abm_pheno_eg_counts(cells)
-    push!(S_EG0_vec, nS_EG0)
-    push!(S_EG1_vec, nS_EG1)
-    push!(R_EG0_vec, nR_EG0)
-    push!(R_EG1_vec, nR_EG1)
-    push!(E_EG0_vec, nE_EG0)
-    push!(E_EG1_vec, nE_EG1)
-    nothing
+function _invivo_abm_pheno_eg_counts(cells::DenseCells{6})
+    c = cells.counts
+    return c.S_EG0, c.S_EG1, c.R_EG0, c.R_EG1, c.E_EG0, c.E_EG1
 end
 
 function seed_invivo_cells(N::Int64, rho::Float64, fEG1::Float64, Nbuff::Int64;
     skew_lib::Bool = false, use_lib_probs::Bool = false, bc_unif::Float64 = 0.0,
     Nbc::Int64 = 0, bc_probs = Float64[])
-
-    cells = Vector{InVivoCancerCell}(undef, max(N, Nbuff))
-
-    samp_bcs = _sample_initial_barcodes(N;
-                                       skew_lib = skew_lib,
-                                       use_lib_probs = use_lib_probs,
-                                       bc_unif = bc_unif,
-                                       Nbc = Nbc,
-                                       bc_probs = bc_probs)
-
-    nEG1 = Int64(round(N * fEG1))
-    nEG1 = clamp(nEG1, 0, N)
-    eg1_indices = nEG1 == 0 ? Int64[] : sample(1:N, nEG1, replace = false)
-    eg1_mask = falses(N)
-    for idx in eg1_indices
-        eg1_mask[idx] = true
+    nR = round(Int, rho * N)
+    nEG1 = clamp(round(Int, fEG1 * N), 0, N)
+    # Independently choosing fixed-size R and EG sets gives this hypergeometric
+    # intersection, preserving the original joint initial-state distribution.
+    nR_EG1 = N == 0 ? 0 : rand(Hypergeometric(nR, N - nR, nEG1))
+    nS_EG1 = nEG1 - nR_EG1
+    counts = ResPopInVivoCounts(N - nR - nS_EG1, nS_EG1, nR - nR_EG1, nR_EG1, 0, 0)
+    cells = DenseCells{6, ResPopInVivoCounts}(Vector{Float64}(undef, max(N, Nbuff)), counts, nothing, nothing)
+    barcodes = _sample_initial_barcodes(N; skew_lib, use_lib_probs, bc_unif, Nbc, bc_probs)
+    copyto!(cells.barcode, 1, barcodes, 1, N)
+    for i in N:-1:2
+        j = rand(1:i)
+        cells.barcode[i], cells.barcode[j] = cells.barcode[j], cells.barcode[i]
     end
-
-    for i in 1:N
-        cells[i] = InVivoCancerCell(samp_bcs[i], false, false, eg1_mask[i], true)
-    end
-
-    if rho > 0.0
-        nR = Int64(round(rho * N))
-        if nR > 0
-            R_cells = sample(1:N, nR, replace = false)
-            for i in 1:nR
-                cells[R_cells[i]].R = true
-            end
-        end
-    end
-
-    if Nbuff > N
-        for i in (N + 1):Nbuff
-            cells[i] = make_dead_cell_invivo()
-        end
-    end
-
     return cells
 end
 
-function birth_mutate_event_invivo!(cells, cell_pos::Int64, birth_pos::Int64,
+function birth_mutate_event_invivo!(cells::DenseCells{6}, cell_pos::Int64,
     mu::Float64, sig::Float64, al::Float64, phen_counts)
-    birth_mutate_event!(cells, cell_pos, birth_pos, mu, sig, al, phen_counts)
-    cells[birth_pos].EG = cells[cell_pos].EG
-    return nothing
+    length(cells) < length(cells.barcode) || error("ABM core loop has no available birth slots; increase Nbuff.")
+    mother = cells[cell_pos]
+    phenotype = div(mother.group + 1, 2)
+    outcome = rand()
+    daughter = phenotype
+    if phenotype == 1 && outcome < mu
+        daughter = 2
+    elseif phenotype == 2
+        daughter = outcome < sig ? 1 : outcome < sig + al ? 3 : 2
+    end
+    # A daughter keeps its mother's EG state even when its phenotype changes.
+    group = 2 * (daughter - 1) + (mother.EG ? 2 : 1)
+    _dense_insert!(cells, group, DenseCell{6}(mother.barcode, group, nothing, 0))
+    nothing
 end
 
 function _core_grow_kill_abm_invivo!(
-    cells::Vector{InVivoCancerCell},
-    params::ResPopInVivoParams,
-    sim::ABMSimParams;
-    treat::Bool = false
-)
+    cells::DenseCells{6}, params::ResPopInVivoParams, sim::ABMSimParams;
+    treat::Bool = false)
     @assert 0.0 <= sim.t_frac <= 1.0 "t_frac must be between 0 and 1."
-    @assert params.drug_effect in RESPOP_DRUG_EFFECTS "drug effect can only take :b, :d, or :c."
-    @assert sim.R_real in ["b", "d", "l"] "R_real can only take 'b', 'd' or 'l' as a value."
-
+    @assert sim.drug_effect in RESPOP_DRUG_EFFECTS "Invalid drug effect."
+    @assert sim.R_real in ["b", "d", "l"] "Invalid R_real."
     independent = params.transition_coupling === :independent_rate
     de = sim.drug_effect
     validate_resistant_birth_drug_effect(params, sim.R_real; drug_effect = de)
 
-    lam = params.b - params.d
-    drug_concs = nothing
-    if treat
-        drug_concs = drug_treat_concs(sim.tmax, params.k, params.Dc,
-                                      sim.treat_ons, sim.treat_offs, sim.dt_save_at)
-    end
-
-    # Fixed full-run bounds cover every phenotype, in either coupling mode.
-    bR_bound = sim.R_real == "b" ? params.b - lam * params.del :
-        (sim.R_real == "l" ? params.b * (1 - params.del) : params.b)
-    bmax = max(params.b, bR_bound, 0.0)
-    dR_bound = sim.R_real == "d" ? params.d + lam * params.del : params.d
-    drug_death_bound = treat && de in (:d, :c) ? params.Dc * max(1.0, 1 - params.psi) : 0.0
-    dmax = max(params.d, dR_bound, 0.0) + drug_death_bound
-    transitionmax = independent ? max(params.mu, params.sig + params.al) : 0.0
-    bdmax = bmax + dmax + transitionmax
-
     t = sim.t0
+    c = cells.counts
+    Nt = length(cells)
     _lin_track_start!(sim, cells)
-    t_rec_change = sim.tmax * sim.t_frac
-    t_rec = t_rec_change
-    tvec = Float64[t]
-
-    order_cells!(cells, make_dead_cell_invivo)
-    live_vec = live_positions(cells)
-    dead_vec = dead_positions(cells)
-
-    Nt = n_alive(cells)
-    Rcount = Int64(sum(cell -> cell.R && cell.alive, cells))
-    Ecount = Int64(sum(cell -> cell.E && cell.alive, cells))
-    Scount = Int64(sum(cell -> !cell.R && !cell.E && cell.alive, cells))
-    phen_counts = PhenoCounts(Scount, Rcount, Ecount)
-
-    Nvec = Int64[Nt]
-    Svec = Int64[phen_counts.Scount]
-    Rvec = Int64[phen_counts.Rcount]
-    Evec = Int64[phen_counts.Ecount]
+    Nvec, tvec = Int64[Nt], Float64[t]
+    Svec = Int64[c.S_EG0 + c.S_EG1]
+    Rvec = Int64[c.R_EG0 + c.R_EG1]
+    Evec = Int64[c.E_EG0 + c.E_EG1]
     Pvec = Int64[sim.Passage]
+    S_EG0_vec = Int64[c.S_EG0]
+    S_EG1_vec = Int64[c.S_EG1]
+    R_EG0_vec = Int64[c.R_EG0]
+    R_EG1_vec = Int64[c.R_EG1]
+    E_EG0_vec = Int64[c.E_EG0]
+    E_EG1_vec = Int64[c.E_EG1]
 
-    nS_EG0, nS_EG1, nR_EG0, nR_EG1, nE_EG0, nE_EG1 = _invivo_abm_pheno_eg_counts(cells)
-    S_EG0_vec, S_EG1_vec = [nS_EG0], [nS_EG1]
-    R_EG0_vec, R_EG1_vec = [nR_EG0], [nR_EG1]
-    E_EG0_vec, E_EG1_vec = [nE_EG0], [nE_EG1]
-
-    # A population already at the cap needs no event proposal or clock advance.
-    if Nt == 0 || Nt >= sim.Nmax || t >= sim.tmax
-        return _lin_track_end!(sim, cells, t, ResPopInVivoGrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t,
-            S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec))
-    end
-
-    if bdmax == 0.0
-        t = sim.tmax
-        push!(tvec, t)
-        push!(Nvec, Nt)
-        push!(Svec, phen_counts.Scount)
-        push!(Rvec, phen_counts.Rcount)
-        push!(Evec, phen_counts.Ecount)
+    function record_population!(time)
+        tvec[end] == time && Nvec[end] == length(cells) && return nothing
+        push!(Nvec, length(cells))
+        push!(tvec, time)
+        push!(Svec, c.S_EG0 + c.S_EG1)
+        push!(Rvec, c.R_EG0 + c.R_EG1)
+        push!(Evec, c.E_EG0 + c.E_EG1)
         push!(Pvec, sim.Passage)
-        _push_invivo_abm_pheno_eg_counts!(S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec, cells)
+        push!(S_EG0_vec, c.S_EG0)
+        push!(S_EG1_vec, c.S_EG1)
+        push!(R_EG0_vec, c.R_EG0)
+        push!(R_EG1_vec, c.R_EG1)
+        push!(E_EG0_vec, c.E_EG0)
+        push!(E_EG1_vec, c.E_EG1)
+        nothing
     end
 
-    while t <= sim.tmax && bdmax > 0.0
-        Nt > 0 || error("ABM core loop encountered non-positive live population (Nt=$(Nt)).")
+    function output(time)
+        ResPopInVivoGrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, time,
+            S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec)
+    end
+    if Nt == 0 || Nt >= sim.Nmax || t >= sim.tmax
+        return _lin_track_end!(sim, cells, t, output(t))
+    end
 
-        live_pos = rand(1:length(cells))
-
-        while live_vec[live_pos] == 0
-            live_pos = rand(1:length(cells))
-        end
-
-        ran = rand(Uniform(0, bdmax))
-        denom = bdmax * Nt
-        denom > 0.0 || error("ABM core loop encountered non-positive time-step denominator (bdmax*Nt=$(denom)).")
-        dt = -log(rand()) / denom
-        t += dt
-        _lin_track_until!(sim.lin_tracker, cells, min(t, sim.tmax), sim.Passage)
-
-        if t >= t_rec
-            push!(Nvec, Nt)
-            push!(tvec, min(t, sim.tmax))
-            push!(Svec, phen_counts.Scount)
-            push!(Rvec, phen_counts.Rcount)
-            push!(Evec, phen_counts.Ecount)
-            push!(Pvec, sim.Passage)
-            _push_invivo_abm_pheno_eg_counts!(S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec, cells)
-            t_rec += t_rec_change
-        end
-
-        if t >= sim.tmax
-            t = sim.tmax
-            break
-        end
-
-        if params.del > 0.0
-            if cells[live_pos].R
-                cell_b, cell_d = if sim.R_real == "b"
-                    (params.b - (lam * params.del), params.d)
-                elseif sim.R_real == "d"
-                    (params.b, params.d + (lam * params.del))
-                else
-                    (params.b * (1 - params.del), params.d * (1 - params.del))
-                end
-            else
-                cell_b = params.b
-                cell_d = params.d
-            end
-            cell_b = max(cell_b, 0)
-            cell_d = max(cell_d, 0)
+    # Phenotype birth/death coefficients retain the original fitness and drug
+    # equations. They change only at exposure boundaries; density changes per event.
+    function phenotype_rates(drug, gamma)
+        lam = params.b - params.d
+        bS, dS = params.b, params.d
+        bE, dE = params.b, params.d
+        bR, dR = if params.del > 0.0
+            sim.R_real == "b" ? (max(params.b - lam * params.del, 0.0), params.d) :
+            sim.R_real == "d" ? (params.b, max(params.d + lam * params.del, 0.0)) :
+            (max(params.b * (1 - params.del), 0.0), max(params.d * (1 - params.del), 0.0))
         else
-            cell_b = params.b
-            cell_d = params.d
+            (params.b, params.d)
         end
-
         if treat
-            curr_dconc = curr_dc(t, drug_concs)
+            protected = drug * (1 - params.psi)
             if de == :d
-                cell_d += if cells[live_pos].R || cells[live_pos].E
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
+                dS += drug
+                dR += protected
+                dE += protected
             elseif de == :b
-                cell_b -= if cells[live_pos].R || cells[live_pos].E
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-            elseif de == :c
-                cell_b -= if cells[live_pos].R || cells[live_pos].E
-                    curr_dconc * (1 - params.psi)
-                else
-                    curr_dconc
-                end
-                if cell_b < 0.0
-                    negative_surplus = abs(cell_b)
-                    cell_b = 0.0
-                    cell_d += negative_surplus
-                end
-            end
-        end
-
-        density_factor = max(1 - Nt / sim.Cc, 0.0)
-        cell_b *= density_factor
-        cell_d *= density_factor
-
-        if ran < cell_b
-            any(!c.alive for c in cells) || error("ABM core loop has no available dead slots for an accepted birth; increase Nbuff.")
-            dead_pos = rand(1:length(cells))
-            while dead_vec[dead_pos] == 0
-                dead_pos = rand(1:length(cells))
-            end
-            if independent
-                birth_mutate_event_invivo!(cells, live_pos, dead_pos,
-                                          0.0, 0.0, 0.0, phen_counts)
-            elseif treat
-                curr_rconc = curr_rc(t, drug_concs)
-                al_scal = params.al * curr_rconc
-                birth_mutate_event_invivo!(cells, live_pos, dead_pos,
-                                    params.mu, params.sig, al_scal,
-                                    phen_counts)
+                bS -= drug
+                bR -= protected
+                bE -= protected
             else
-                birth_mutate_event_invivo!(cells, live_pos, dead_pos,
-                                    params.mu, params.sig, 0.0,
-                                    phen_counts)
-            end
-
-            live_vec[dead_pos] = 1
-            dead_vec[dead_pos] = 0
-            Nt += 1
-            if Nt >= sim.Nmax
-                push!(Nvec, Nt)
-                push!(tvec, t)
-                push!(Svec, phen_counts.Scount)
-                push!(Rvec, phen_counts.Rcount)
-                push!(Evec, phen_counts.Ecount)
-                push!(Pvec, sim.Passage)
-                _push_invivo_abm_pheno_eg_counts!(S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec, cells)
-                return _lin_track_end!(sim, cells, t, ResPopInVivoGrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, t,
-            S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec))
-            end
-        end
-
-        if bmax <= ran < bmax + cell_d
-            death_event!(cells, live_pos, phen_counts)
-            live_vec[live_pos] = 0
-            dead_vec[live_pos] = 1
-            Nt -= 1
-        end
-
-        if independent
-            # Fixed, disjoint intervals permit at most one event per proposal.
-            transition_start = bmax + dmax
-            if cells[live_pos].R && !cells[live_pos].E
-                gamma = treat ? clamp(curr_rc(t, drug_concs), 0.0, 1.0) : 0.0
-                if transition_start <= ran < transition_start + params.sig
-                    respop_R_to_S_transition_event!(cells, live_pos, phen_counts)
-                elseif transition_start + params.sig <= ran < transition_start + params.sig + params.al * gamma
-                    respop_R_to_E_transition_event!(cells, live_pos, phen_counts)
+                bS -= drug
+                bR -= protected
+                bE -= protected
+                if bS < 0.0
+                    dS -= bS
+                    bS = 0.0
                 end
-            elseif !cells[live_pos].R && !cells[live_pos].E
-                if transition_start <= ran < transition_start + params.mu
-                    respop_S_to_R_transition_event!(cells, live_pos, phen_counts)
+                if bR < 0.0
+                    dR -= bR
+                    bR = 0.0
+                end
+                if bE < 0.0
+                    dE -= bE
+                    bE = 0.0
                 end
             end
         end
-
-        if Nt <= 0
-            push!(Nvec, Nt)
-            push!(tvec, t)
-            push!(Svec, phen_counts.Scount)
-            push!(Rvec, phen_counts.Rcount)
-            push!(Evec, phen_counts.Ecount)
-            push!(Pvec, sim.Passage)
-            _push_invivo_abm_pheno_eg_counts!(S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec, cells)
-            break
-        end
+        return bS, dS, bR, dR, bE, dE
     end
 
-    fin_t = last(tvec)
-    return _lin_track_end!(sim, cells, t, ResPopInVivoGrowOut(Nvec, tvec, Svec, Rvec, Evec, Pvec, fin_t,
-            S_EG0_vec, S_EG1_vec, R_EG0_vec, R_EG1_vec, E_EG0_vec, E_EG1_vec))
+    exposure = _abm_exposure(sim, params, treat)
+    level = 1
+    rates = phenotype_rates(exposure.drug[level], exposure.resistance[level])
+    cadence = sim.tmax * sim.t_frac
+    next_record = sim.t_frac > 0.0 ? t + cadence : Inf
+    while t < sim.tmax && Nt > 0
+        density_factor = max(1 - Nt / sim.Cc, 0.0)
+        gamma = exposure.resistance[level]
+        bS, dS, bR, dR, bE, dE = rates
+        # EG affects engraftment, not these within-host phenotype coefficients.
+        # Each EG block has its own source count and preserves inherited EG.
+        activities = (
+            c.S_EG0 * bS * density_factor,
+            c.S_EG0 * dS * density_factor,
+            c.R_EG0 * bR * density_factor,
+            c.R_EG0 * dR * density_factor,
+            c.E_EG0 * bE * density_factor,
+            c.E_EG0 * dE * density_factor,
+            independent ? c.S_EG0 * params.mu : 0.0,
+            independent ? c.R_EG0 * params.sig : 0.0,
+            independent && treat ? c.R_EG0 * params.al * clamp(gamma, 0.0, 1.0) : 0.0,
+            c.S_EG1 * bS * density_factor,
+            c.S_EG1 * dS * density_factor,
+            c.R_EG1 * bR * density_factor,
+            c.R_EG1 * dR * density_factor,
+            c.E_EG1 * bE * density_factor,
+            c.E_EG1 * dE * density_factor,
+            independent ? c.S_EG1 * params.mu : 0.0,
+            independent ? c.R_EG1 * params.sig : 0.0,
+            independent && treat ? c.R_EG1 * params.al * clamp(gamma, 0.0, 1.0) : 0.0,
+        )
+        total = sum(activities)
+        isfinite(total) && all(a -> isfinite(a) && a >= 0.0, activities) || error("Invalid ABM event activity.")
+        proposed = total > 0.0 ? t - log(rand()) / total : Inf
+        boundary = exposure.stops[level]
+        stop = min(proposed, boundary, sim.tmax)
+        _lin_track_until!(sim.lin_tracker, cells, stop, sim.Passage)
+        while next_record <= stop
+            record_population!(next_record)
+            next_record += cadence
+        end
+        t = stop
+        t >= sim.tmax && break
+        if proposed >= boundary
+            level += 1
+            rates = phenotype_rates(exposure.drug[level], exposure.resistance[level])
+            continue
+        end
+
+        # Each EG stratum has S/R/E birth and death channels, followed by the
+        # three independent conversions. Paired block indices retain EG identity.
+        event = _abm_choose_event(activities, total)
+        eg = event > 9 ? 1 : 0
+        channel = event - 9 * eg
+        phenotype = channel <= 6 ? div(channel + 1, 2) : channel == 7 ? 1 : 2
+        group = 2 * (phenotype - 1) + eg + 1
+        cell_pos = rand(_dense_start(cells, group):_dense_end(cells, group))
+        if channel <= 6
+            if isodd(channel)
+                birth_mutate_event_invivo!(cells, cell_pos,
+                    independent ? 0.0 : params.mu, independent ? 0.0 : params.sig,
+                    independent || !treat ? 0.0 : params.al * gamma, c)
+            else
+                _dense_delete!(cells, group, cell_pos)
+            end
+        else
+            target = channel == 7 ? 3 + eg : channel == 8 ? 1 + eg : 5 + eg
+            _dense_convert!(cells, group, target, cell_pos)
+        end
+        Nt = length(cells)
+        if sim.t_frac == 0.0 || Nt == 0 || Nt >= sim.Nmax
+            record_population!(t)
+        end
+        Nt >= sim.Nmax && break
+    end
+    record_population!(t)
+    return _lin_track_end!(sim, cells, t, output(t))
 end
 
 function run_model_core_abm(model::ResPopInVivo_ABM, state::ResPopInVivoABMState, sim::ABMSimParams; treat::Bool = false)
@@ -381,13 +289,35 @@ function run_model_core_abm(model::ResPopInVivo_ABM, state::ResPopInVivoABMState
 end
 
 """Assign an InVivo cell phenotype by uniformly sampled observed barcode identities."""
-function _assign_invivo_phenotype_by_barcode!(cells::Vector{InVivoCancerCell}, field::Symbol, fraction::Float64)
+function _assign_invivo_phenotype_by_barcode!(cells::DenseCells{6}, field::Symbol, fraction::Float64)
     field in (:R, :EG) || error("Only R and EG can be assigned by barcode.")
-    barcodes = unique([cell.barcode for cell in cells if cell.alive])
-    n = round(Int, fraction*length(barcodes))
-    selected = Set(n == 0 ? eltype(barcodes)[] : sample(barcodes, n, replace = false))
+    barcodes = unique(view(cells.barcode, 1:length(cells)))
+    n = round(Int, fraction * length(barcodes))
+    selected = Set(n == 0 ? Float64[] : sample(barcodes, n, replace = false))
+    # Barcode-level reassignment is a one-off setup operation. Rebuild groups
+    # while keeping the other inherited phenotype property unchanged.
+    result = _empty_dense_like(cells, length(cells.barcode))
     for cell in cells
-        cell.alive && setproperty!(cell, field, cell.barcode in selected)
+        resistant = field == :R ? cell.barcode in selected : cell.R
+        eg = field == :EG ? cell.barcode in selected : cell.EG
+        phenotype = cell.E ? 3 : resistant ? 2 : 1
+        group = 2 * (phenotype - 1) + (eg ? 2 : 1)
+        _dense_insert!(result, group, DenseCell{6}(cell.barcode, group, nothing, 0))
     end
-    return nothing
+    cells.barcode = result.barcode
+    cells.counts = result.counts
+    nothing
+end
+
+"""Thin living EG-tagged cells independently, preserving all six phenotype blocks."""
+function engraftment_selection(cells::DenseCells{6}, pEG::Real, sEG::Real)
+    _validate_engraftment_probabilities(pEG, sEG)
+    selected = copy(cells)
+    _dense_filter!(selected) do cell
+        rand() < (cell.EG ? pEG : pEG * (1 - sEG))
+    end
+    c = selected.counts
+    nEG1 = c.S_EG1 + c.R_EG1 + c.E_EG1
+    return selected, Dict("N_engraft" => length(selected),
+        "nEG0_engraft" => length(selected) - nEG1, "nEG1_engraft" => nEG1)
 end

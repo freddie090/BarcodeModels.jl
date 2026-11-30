@@ -228,7 +228,7 @@ BarcodeModels.jl
 
 - `src/models/res_pop_abm_types.jl` and `src/models/res_dmg_abm_types.jl`
   - Each keeps standard ABM and EvBC sections together for one biological model.
-  - Defines cell, count, output, and state types; dead-cell factories; seeding; phenotype labels; typed lineage-initialisation forwarding methods; and cell conversion.
+  - Defines read-only cell aliases, named phenotype counts, output and dense state types; reserved-capacity adapters; seeding; phenotype labels; typed lineage-initialisation forwarding methods; and standard-to-EvBC ownership transfer. Slot-level barcode/history/ID mechanics live in the existing ABM helpers.
 - `src/models/res_pop_abm_events.jl` and `src/models/res_dmg_abm_events.jl`
   - Each contains standard birth, shared phenotype/death handlers, and lineage-aware birth for one biological model; ResDmg also includes damage and repair.
   - Load both family types files before events, and events before the existing ABM model files. Existing model-core order is preserved.
